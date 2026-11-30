@@ -1470,7 +1470,7 @@ function LeadsTab({ leads, leadsPage = 1, leadsTotal = 0, leadsHasMore = false, 
                             title="Click to edit"
                           >
                             {val != null
-                              ? <span className="text-gray-800">{String(val)}</span>
+                              ? <span className="block w-full truncate text-gray-800" title={String(val)}>{String(val)}</span>
                               : <span className="text-gray-300 italic group-hover:text-teal-300 text-xs">empty</span>
                             }
                           </button>
