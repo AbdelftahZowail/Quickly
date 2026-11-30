@@ -13,12 +13,14 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, delete, desc, exists, false, func, select
+from sqlalchemy import and_, delete, desc, exists, false, func, literal, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app import time as time_provider
 from app.app_settings import get_gmail_sync_config, get_google_oauth_credentials, get_office365_oauth_credentials
@@ -80,6 +82,29 @@ RECENT_RECOVERY_MAX_MESSAGES = _parse_message_limit_from_env(
     default_raw="120",
     minimum=20,
 )
+
+# Thread detail returns the newest window only; a single giant thread must not
+# decide payload size or memory.
+THREAD_MESSAGE_PAGE_SIZE = _parse_message_limit_from_env(
+    "UNIBOX_THREAD_MESSAGE_LIMIT",
+    default_raw="200",
+    minimum=20,
+) or 200
+
+# Cross-inbox sync/backfill fan-out. Provider APIs and the DB pool are the
+# bottleneck; four concurrent inboxes keeps a large account from opening one
+# connection per inbox at once.
+UNIBOX_SYNC_CONCURRENCY = _parse_message_limit_from_env(
+    "UNIBOX_SYNC_CONCURRENCY",
+    default_raw="4",
+    minimum=1,
+) or 4
+UNIBOX_SYNC_CONCURRENCY = min(UNIBOX_SYNC_CONCURRENCY, 16)
+UNIBOX_SYNC_BATCH_SIZE = _parse_message_limit_from_env(
+    "UNIBOX_SYNC_BATCH_SIZE",
+    default_raw="25",
+    minimum=1,
+) or 25
 
 
 class GmailAPIError(RuntimeError):
@@ -445,10 +470,6 @@ def _gmail_list_message_ids(
     return out
 
 
-def _gmail_list_all_message_ids(access_token: str, *, max_messages: int | None = None) -> list[str]:
-    return _gmail_list_message_ids(access_token, max_messages=max_messages)
-
-
 def _gmail_list_message_ids_in_window(
     access_token: str,
     *,
@@ -764,6 +785,7 @@ async def _classify_and_notify_bg(
 
             from app.models import CampaignLead as _CL
 
+            _cl_ids = []
             for camp_id in campaign_ids:
                 cl_res = await session.execute(
                     select(_CL).where(
@@ -774,6 +796,7 @@ async def _classify_and_notify_bg(
                 cl = cl_res.scalar_one_or_none()
                 if not cl:
                     continue
+                _cl_ids.append(cl.id)
                 if classification == "unsubscribed":
                     cl.enrollment_status = "unsubscribed"
                     cl.interest_status = None
@@ -788,9 +811,11 @@ async def _classify_and_notify_bg(
                     cl.interest_status = "interested"
 
             await session.flush()
-            from app.routers.schedule import recalculate_all_campaigns
+            # Lead-scoped repair, not an inline full rebuild: recalculate only
+            # the enrollments whose classification just changed.
+            from app.queue_ops import recalc_leads
 
-            await recalculate_all_campaigns(session)
+            await recalc_leads(session, _cl_ids)
             await session.commit()
 
             # Fire the appropriate webhook event
@@ -1479,9 +1504,16 @@ async def _get_smtp_thread_messages(
             SmtpMessage.inbox_id == inbox_id,
             SmtpMessage.thread_key == thread_id,
         )
-        .order_by(SmtpMessage.received_at.asc(), SmtpMessage.created_at.asc())
+        .order_by(
+            desc(SmtpMessage.received_at).nulls_last(),
+            desc(SmtpMessage.created_at).nulls_last(),
+            desc(SmtpMessage.message_id),
+        )
+        .limit(THREAD_MESSAGE_PAGE_SIZE + 1)
     )
-    messages = msg_rows.scalars().all()
+    newest_messages = msg_rows.scalars().all()
+    has_more = len(newest_messages) > THREAD_MESSAGE_PAGE_SIZE
+    messages = list(reversed(newest_messages[:THREAD_MESSAGE_PAGE_SIZE]))
 
     out_messages: list[dict[str, Any]] = []
     subject = thread.subject or "(no subject)"
@@ -1518,6 +1550,7 @@ async def _get_smtp_thread_messages(
         "subject": subject,
         "last_message_timestamp": _dt_to_iso(thread.last_received_at),
         "messages": out_messages,
+        "has_more": has_more,
     }
 
 
@@ -1996,21 +2029,188 @@ async def _cleanup_thread_if_empty(db: AsyncSession, inbox_id: int, thread_id: s
         await db.delete(thread)
 
 
-def _unibox_lead_status_filter_criterion(lead_sq, lead_status: str):
-    """Filter unibox rows by enrollment, replied (LeadReply), or interest_status."""
+def _unibox_lead_status_filter_criterion(thread_table, lead_status: str):
+    """Filter threads by enrollment, replied (LeadReply), or interest_status.
+
+    The unibox maps a thread to the first ``EmailLog`` row for that thread
+    (ordered by id). The mapping is materialised once as a windowed subquery
+    and used as a semijoin, so the filter does not run a correlated lookup per
+    thread row. It is also the only path that reads ``email_log``.
+    """
     ls = (lead_status or "").strip().lower()
+    if ls not in ENROLLMENT_STATUSES and ls != "replied" and ls not in LEAD_INTERESTS:
+        return false()
+
+    thread_id_col = (
+        GmailThread.thread_id
+        if thread_table is GmailThread
+        else Office365Thread.conversation_id
+        if thread_table is Office365Thread
+        else SmtpThread.thread_key
+    )
+
+    cl = aliased(CampaignLead, name="unibox_cl")
+    rn = (
+        func.row_number()
+        .over(partition_by=EmailLog.thread_id, order_by=EmailLog.id)
+        .label("rn")
+    )
+    mapping = (
+        select(
+            EmailLog.thread_id.label("thread_id"),
+            EmailLog.lead_id.label("lead_id"),
+            EmailLog.campaign_id.label("campaign_id"),
+            cl.enrollment_status.label("enrollment_status"),
+            cl.interest_status.label("interest_status"),
+            rn,
+        )
+        .select_from(EmailLog)
+        .join(Lead, Lead.id == EmailLog.lead_id)
+        .join(
+            cl,
+            and_(cl.lead_id == EmailLog.lead_id, cl.campaign_id == EmailLog.campaign_id),
+        )
+        .where(EmailLog.thread_id.isnot(None))
+        .subquery()
+    )
+
+    matching = select(mapping.c.thread_id).where(mapping.c.rn == 1)
     if ls in ENROLLMENT_STATUSES:
-        return lead_sq.c.lead_status == ls
-    if ls == "replied":
-        return exists(
-            select(1).select_from(LeadReply).where(
-                LeadReply.lead_id == lead_sq.c.lead_id,
-                LeadReply.campaign_id == lead_sq.c.campaign_id,
+        matching = matching.where(mapping.c.enrollment_status == ls)
+    elif ls in LEAD_INTERESTS:
+        matching = matching.where(mapping.c.interest_status == ls)
+    else:
+        lr = aliased(LeadReply, name="unibox_lr")
+        matching = matching.where(
+            exists(
+                select(literal(1))
+                .select_from(lr)
+                .where(lr.lead_id == mapping.c.lead_id, lr.campaign_id == mapping.c.campaign_id)
             )
         )
-    if ls in LEAD_INTERESTS:
-        return lead_sq.c.interest_status == ls
-    return false()
+    return thread_id_col.in_(matching)
+
+
+def _unibox_thread_criteria(
+    thread_table,
+    *,
+    leads_only: bool,
+    lead_status: str | None,
+) -> list:
+    criteria = []
+    if leads_only:
+        criteria.append(thread_table.is_lead_thread.is_(True))
+    if lead_status:
+        criteria.append(_unibox_lead_status_filter_criterion(thread_table, lead_status))
+    return criteria
+
+
+async def _load_unibox_lead_map(
+    db: AsyncSession,
+    thread_ids: list[str],
+) -> dict[str, tuple[str | None, str | None]]:
+    """Resolve the unibox lead badge for the page's thread ids only."""
+    if not thread_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                EmailLog.thread_id,
+                Lead.email,
+                CampaignLead.enrollment_status,
+                CampaignLead.interest_status,
+            )
+            .join(Lead, Lead.id == EmailLog.lead_id)
+            .join(
+                CampaignLead,
+                and_(
+                    CampaignLead.lead_id == EmailLog.lead_id,
+                    CampaignLead.campaign_id == EmailLog.campaign_id,
+                ),
+            )
+            .where(EmailLog.thread_id.in_(thread_ids))
+            .order_by(EmailLog.thread_id, EmailLog.id)
+        )
+    ).all()
+    out: dict[str, tuple[str | None, str | None]] = {}
+    for row in rows:
+        if row.thread_id not in out:
+            out[row.thread_id] = (row.email, row.enrollment_status)
+    return out
+
+
+async def _load_latest_gmail_message_meta(
+    db: AsyncSession,
+    thread_keys: list[tuple[int, str]],
+) -> dict[tuple[int, str], tuple[str | None, str | None]]:
+    """Latest (snippet, headers_json) for the page's Gmail threads only."""
+    if not thread_keys:
+        return {}
+    rn = (
+        func.row_number()
+        .over(
+            partition_by=(GmailMessage.inbox_id, GmailMessage.thread_id),
+            order_by=(desc(GmailMessage.internal_date), desc(GmailMessage.message_id)),
+        )
+        .label("rn")
+    )
+    latest = (
+        select(
+            GmailMessage.inbox_id,
+            GmailMessage.thread_id,
+            GmailMessage.snippet,
+            GmailMessage.headers_json,
+            rn,
+        )
+        .where(tuple_(GmailMessage.inbox_id, GmailMessage.thread_id).in_(thread_keys))
+        .subquery()
+    )
+    rows = (
+        await db.execute(
+            select(
+                latest.c.inbox_id,
+                latest.c.thread_id,
+                latest.c.snippet,
+                latest.c.headers_json,
+            ).where(latest.c.rn == 1)
+        )
+    ).all()
+    return {(row.inbox_id, row.thread_id): (row.snippet, row.headers_json) for row in rows}
+
+
+async def _load_latest_provider_snippets(
+    db: AsyncSession,
+    model,
+    thread_key_col,
+    thread_keys: list[tuple[int, str]],
+) -> dict[tuple[int, str], str]:
+    """Latest snippet text for the page's O365/SMTP threads only."""
+    if not thread_keys:
+        return {}
+    rn = (
+        func.row_number()
+        .over(
+            partition_by=(model.inbox_id, thread_key_col),
+            order_by=desc(model.received_at),
+        )
+        .label("rn")
+    )
+    latest = (
+        select(
+            model.inbox_id,
+            thread_key_col.label("thread_id"),
+            func.substr(func.coalesce(model.body_plain, ""), 1, 200).label("snippet"),
+            rn,
+        )
+        .where(tuple_(model.inbox_id, thread_key_col).in_(thread_keys))
+        .subquery()
+    )
+    rows = (
+        await db.execute(
+            select(latest.c.inbox_id, latest.c.thread_id, latest.c.snippet).where(latest.c.rn == 1)
+        )
+    ).all()
+    return {(row.inbox_id, row.thread_id): row.snippet or "" for row in rows}
 
 
 async def list_unibox_conversations(
@@ -2021,54 +2221,27 @@ async def list_unibox_conversations(
     leads_only: bool = False,
     lead_status: str | None = None,
 ) -> dict[str, Any]:
+    """Page-bounded unibox thread list.
+
+    Ordering/filtering happens over thread metadata (one row per thread); only
+    the page's latest message headers/snippet and lead badges are resolved
+    afterwards. Message bodies are never selected for the list.
+    """
+    page = max(1, int(page))
+    page_size = max(1, int(page_size))
     offset = (page - 1) * page_size
+    # Any thread in the global top ``offset + page_size`` is also in its own
+    # provider's top ``offset + page_size``, so per-provider limits are exact.
+    fetch_limit = offset + page_size
 
-    # Shared: one lead per thread (works for both Gmail thread_id and O365 conversation_id
-    # because EmailLog.thread_id stores the conversation id for both providers).
-    # Pipeline badge uses CampaignLead.enrollment_status (not legacy Lead.status).
-    lead_sq = (
-        select(
-            EmailLog.thread_id.label("thread_id"),
-            Lead.email.label("lead_email"),
-            CampaignLead.enrollment_status.label("lead_status"),
-            EmailLog.lead_id.label("lead_id"),
-            EmailLog.campaign_id.label("campaign_id"),
-            CampaignLead.interest_status.label("interest_status"),
-            func.row_number()
-            .over(
-                partition_by=EmailLog.thread_id,
-                order_by=EmailLog.id,
-            )
-            .label("rn"),
-        )
-        .join(Lead, Lead.id == EmailLog.lead_id)
-        .join(
-            CampaignLead,
-            and_(
-                CampaignLead.lead_id == EmailLog.lead_id,
-                CampaignLead.campaign_id == EmailLog.campaign_id,
-            ),
-        )
-        .where(EmailLog.thread_id.isnot(None))
-        .subquery()
+    gmail_criteria = _unibox_thread_criteria(
+        GmailThread, leads_only=leads_only, lead_status=lead_status
     )
-
-    # ── Gmail threads ─────────────────────────────────────────────────────
-    latest_message_sq = (
-        select(
-            GmailMessage.inbox_id.label("inbox_id"),
-            GmailMessage.thread_id.label("thread_id"),
-            GmailMessage.snippet.label("snippet"),
-            GmailMessage.headers_json.label("headers_json"),
-            GmailMessage.internal_date.label("internal_date"),
-            func.row_number()
-            .over(
-                partition_by=(GmailMessage.inbox_id, GmailMessage.thread_id),
-                order_by=(desc(GmailMessage.internal_date), desc(GmailMessage.message_id)),
-            )
-            .label("rn"),
-        )
-        .subquery()
+    o365_criteria = _unibox_thread_criteria(
+        Office365Thread, leads_only=leads_only, lead_status=lead_status
+    )
+    smtp_criteria = _unibox_thread_criteria(
+        SmtpThread, leads_only=leads_only, lead_status=lead_status
     )
 
     gmail_stmt = (
@@ -2080,51 +2253,18 @@ async def list_unibox_conversations(
             GmailThread.is_lead_thread,
             GmailThread.unread_lead_reply,
             Inbox.email.label("account_email"),
-            latest_message_sq.c.snippet.label("last_snippet"),
-            latest_message_sq.c.headers_json.label("last_headers_json"),
-            lead_sq.c.lead_email.label("lead_email"),
-            lead_sq.c.lead_status.label("lead_status"),
         )
         .join(Inbox, Inbox.id == GmailThread.inbox_id)
-        .outerjoin(
-            latest_message_sq,
-            and_(
-                latest_message_sq.c.inbox_id == GmailThread.inbox_id,
-                latest_message_sq.c.thread_id == GmailThread.thread_id,
-                latest_message_sq.c.rn == 1,
-            ),
+        .where(*gmail_criteria)
+        # NULLs last: a thread mirrored without a date must never fill the
+        # bounded window ahead of real threads (Postgres DESC puts NULL first).
+        .order_by(
+            desc(GmailThread.unread_lead_reply),
+            desc(GmailThread.last_internal_date).nulls_last(),
+            GmailThread.thread_id.asc(),
         )
-        .outerjoin(
-            lead_sq,
-            and_(
-                lead_sq.c.thread_id == GmailThread.thread_id,
-                lead_sq.c.rn == 1,
-            ),
-        )
+        .limit(fetch_limit)
     )
-    if leads_only:
-        gmail_stmt = gmail_stmt.where(GmailThread.is_lead_thread.is_(True))
-    if lead_status:
-        gmail_stmt = gmail_stmt.where(_unibox_lead_status_filter_criterion(lead_sq, lead_status))
-
-    gmail_rows = (await db.execute(gmail_stmt)).all()
-
-    # ── Office 365 threads ────────────────────────────────────────────────
-    o365_latest_msg_sq = (
-        select(
-            Office365Message.inbox_id.label("inbox_id"),
-            Office365Message.conversation_id.label("thread_id"),
-            Office365Message.body_plain.label("snippet"),
-            func.row_number()
-            .over(
-                partition_by=(Office365Message.inbox_id, Office365Message.conversation_id),
-                order_by=desc(Office365Message.received_at),
-            )
-            .label("rn"),
-        )
-        .subquery()
-    )
-
     o365_stmt = (
         select(
             Office365Thread.inbox_id,
@@ -2134,50 +2274,16 @@ async def list_unibox_conversations(
             Office365Thread.is_lead_thread,
             Office365Thread.unread_lead_reply,
             Inbox.email.label("account_email"),
-            o365_latest_msg_sq.c.snippet.label("last_snippet"),
-            lead_sq.c.lead_email.label("lead_email"),
-            lead_sq.c.lead_status.label("lead_status"),
         )
         .join(Inbox, Inbox.id == Office365Thread.inbox_id)
-        .outerjoin(
-            o365_latest_msg_sq,
-            and_(
-                o365_latest_msg_sq.c.inbox_id == Office365Thread.inbox_id,
-                o365_latest_msg_sq.c.thread_id == Office365Thread.conversation_id,
-                o365_latest_msg_sq.c.rn == 1,
-            ),
+        .where(*o365_criteria)
+        .order_by(
+            desc(Office365Thread.unread_lead_reply),
+            desc(Office365Thread.last_received_at).nulls_last(),
+            Office365Thread.conversation_id.asc(),
         )
-        .outerjoin(
-            lead_sq,
-            and_(
-                lead_sq.c.thread_id == Office365Thread.conversation_id,
-                lead_sq.c.rn == 1,
-            ),
-        )
+        .limit(fetch_limit)
     )
-    if leads_only:
-        o365_stmt = o365_stmt.where(Office365Thread.is_lead_thread.is_(True))
-    if lead_status:
-        o365_stmt = o365_stmt.where(_unibox_lead_status_filter_criterion(lead_sq, lead_status))
-
-    o365_rows = (await db.execute(o365_stmt)).all()
-
-    # ── SMTP threads ────────────────────────────────────────────────────
-    smtp_latest_msg_sq = (
-        select(
-            SmtpMessage.inbox_id.label("inbox_id"),
-            SmtpMessage.thread_key.label("thread_id"),
-            SmtpMessage.body_plain.label("snippet"),
-            func.row_number()
-            .over(
-                partition_by=(SmtpMessage.inbox_id, SmtpMessage.thread_key),
-                order_by=desc(SmtpMessage.received_at),
-            )
-            .label("rn"),
-        )
-        .subquery()
-    )
-
     smtp_stmt = (
         select(
             SmtpThread.inbox_id,
@@ -2187,54 +2293,50 @@ async def list_unibox_conversations(
             SmtpThread.is_lead_thread,
             SmtpThread.unread_lead_reply,
             Inbox.email.label("account_email"),
-            smtp_latest_msg_sq.c.snippet.label("last_snippet"),
-            lead_sq.c.lead_email.label("lead_email"),
-            lead_sq.c.lead_status.label("lead_status"),
         )
         .join(Inbox, Inbox.id == SmtpThread.inbox_id)
-        .outerjoin(
-            smtp_latest_msg_sq,
-            and_(
-                smtp_latest_msg_sq.c.inbox_id == SmtpThread.inbox_id,
-                smtp_latest_msg_sq.c.thread_id == SmtpThread.thread_key,
-                smtp_latest_msg_sq.c.rn == 1,
-            ),
+        .where(*smtp_criteria)
+        .order_by(
+            desc(SmtpThread.unread_lead_reply),
+            desc(SmtpThread.last_received_at).nulls_last(),
+            SmtpThread.thread_key.asc(),
         )
-        .outerjoin(
-            lead_sq,
-            and_(
-                lead_sq.c.thread_id == SmtpThread.thread_key,
-                lead_sq.c.rn == 1,
-            ),
-        )
+        .limit(fetch_limit)
     )
-    if leads_only:
-        smtp_stmt = smtp_stmt.where(SmtpThread.is_lead_thread.is_(True))
-    if lead_status:
-        smtp_stmt = smtp_stmt.where(_unibox_lead_status_filter_criterion(lead_sq, lead_status))
 
-    smtp_rows = (await db.execute(smtp_stmt)).all()
+    gmail_rows, o365_rows, smtp_rows = (
+        await db.execute(gmail_stmt),
+        await db.execute(o365_stmt),
+        await db.execute(smtp_stmt),
+    )
+    gmail_rows = gmail_rows.all()
+    o365_rows = o365_rows.all()
+    smtp_rows = smtp_rows.all()
 
-    # ── Merge both providers into a single sorted list ────────────────────
+    total_stmt = (
+        select(func.count()).select_from(GmailThread).where(*gmail_criteria).scalar_subquery()
+        + select(func.count()).select_from(Office365Thread).where(*o365_criteria).scalar_subquery()
+        + select(func.count()).select_from(SmtpThread).where(*smtp_criteria).scalar_subquery()
+    )
+    total = int((await db.execute(select(total_stmt))).scalar_one() or 0)
+
     items: list[dict[str, Any]] = []
 
     for row in gmail_rows:
-        subject = _header_value(row.last_headers_json or "", "Subject") or "(no subject)"
-        last_snippet = row.last_snippet or row.thread_snippet or ""
         ts_dt = _epoch_ms_to_dt(row.last_internal_date)
         items.append(
             {
                 "thread_id": row.thread_id,
                 "inbox_id": row.inbox_id,
                 "inbox_account": row.account_email,
-                "subject": subject,
-                "last_message_snippet": last_snippet,
+                "subject": "(no subject)",
+                "last_message_snippet": row.thread_snippet or "",
                 "timestamp": _dt_to_iso(ts_dt),
                 "_sort_ts": ts_dt.timestamp() if ts_dt else 0.0,
                 "is_lead_thread": bool(row.is_lead_thread),
                 "unread_lead_reply": bool(row.unread_lead_reply),
-                "lead_email": row.lead_email or None,
-                "lead_status": row.lead_status or None,
+                "lead_email": None,
+                "lead_status": None,
                 "provider": "gmail",
             }
         )
@@ -2247,13 +2349,13 @@ async def list_unibox_conversations(
                 "inbox_id": row.inbox_id,
                 "inbox_account": row.account_email,
                 "subject": row.subject or "(no subject)",
-                "last_message_snippet": (row.last_snippet or "")[:200],
+                "last_message_snippet": "",
                 "timestamp": _dt_to_iso(ts_dt),
                 "_sort_ts": ts_dt.timestamp() if ts_dt else 0.0,
                 "is_lead_thread": bool(row.is_lead_thread),
                 "unread_lead_reply": bool(row.unread_lead_reply),
-                "lead_email": row.lead_email or None,
-                "lead_status": row.lead_status or None,
+                "lead_email": None,
+                "lead_status": None,
                 "provider": "office365",
             }
         )
@@ -2266,13 +2368,13 @@ async def list_unibox_conversations(
                 "inbox_id": row.inbox_id,
                 "inbox_account": row.account_email,
                 "subject": row.subject or "(no subject)",
-                "last_message_snippet": (row.last_snippet or "")[:200],
+                "last_message_snippet": "",
                 "timestamp": _dt_to_iso(ts_dt),
                 "_sort_ts": ts_dt.timestamp() if ts_dt else 0.0,
                 "is_lead_thread": bool(row.is_lead_thread),
                 "unread_lead_reply": bool(row.unread_lead_reply),
-                "lead_email": row.lead_email or None,
-                "lead_status": row.lead_status or None,
+                "lead_email": None,
+                "lead_status": None,
                 "provider": "smtp",
             }
         )
@@ -2280,10 +2382,45 @@ async def list_unibox_conversations(
     # Unread lead replies pinned to top, then most recent first.
     items.sort(key=lambda x: (int(x["unread_lead_reply"]), x["_sort_ts"]), reverse=True)
 
-    total = len(items)
     page_items = items[offset: offset + page_size]
+    if page_items:
+        lead_map = await _load_unibox_lead_map(
+            db, sorted({item["thread_id"] for item in page_items})
+        )
+        gmail_meta = await _load_latest_gmail_message_meta(
+            db,
+            [(item["inbox_id"], item["thread_id"]) for item in page_items if item["provider"] == "gmail"],
+        )
+        o365_snippets = await _load_latest_provider_snippets(
+            db,
+            Office365Message,
+            Office365Message.conversation_id,
+            [(item["inbox_id"], item["thread_id"]) for item in page_items if item["provider"] == "office365"],
+        )
+        smtp_snippets = await _load_latest_provider_snippets(
+            db,
+            SmtpMessage,
+            SmtpMessage.thread_key,
+            [(item["inbox_id"], item["thread_id"]) for item in page_items if item["provider"] == "smtp"],
+        )
+
+        for item in page_items:
+            lead = lead_map.get(item["thread_id"])
+            if lead is not None:
+                item["lead_email"], item["lead_status"] = lead
+            key = (item["inbox_id"], item["thread_id"])
+            if item["provider"] == "gmail":
+                snippet, headers_json = gmail_meta.get(key, (None, None))
+                item["subject"] = _header_value(headers_json or "", "Subject") or "(no subject)"
+                if snippet:
+                    item["last_message_snippet"] = snippet
+            elif item["provider"] == "office365":
+                item["last_message_snippet"] = (o365_snippets.get(key) or "")[:200]
+            else:
+                item["last_message_snippet"] = (smtp_snippets.get(key) or "")[:200]
+
     for item in page_items:
-        del item["_sort_ts"]
+        item.pop("_sort_ts", None)
 
     return {
         "items": page_items,
@@ -2421,9 +2558,16 @@ async def _get_o365_thread_messages(
             Office365Message.inbox_id == inbox_id,
             Office365Message.conversation_id == thread_id,
         )
-        .order_by(Office365Message.received_at.asc(), Office365Message.created_at.asc())
+        .order_by(
+            desc(Office365Message.received_at).nulls_last(),
+            desc(Office365Message.created_at).nulls_last(),
+            desc(Office365Message.message_id),
+        )
+        .limit(THREAD_MESSAGE_PAGE_SIZE + 1)
     )
-    messages = msg_rows.scalars().all()
+    newest_messages = msg_rows.scalars().all()
+    has_more = len(newest_messages) > THREAD_MESSAGE_PAGE_SIZE
+    messages = list(reversed(newest_messages[:THREAD_MESSAGE_PAGE_SIZE]))
 
     inbox_email_lower = account_email.lower()
     out_messages: list[dict[str, Any]] = []
@@ -2456,6 +2600,7 @@ async def _get_o365_thread_messages(
         "subject": thread.subject or "(no subject)",
         "last_message_timestamp": _dt_to_iso(thread.last_received_at),
         "messages": out_messages,
+        "has_more": has_more,
     }
 
 
@@ -2535,9 +2680,16 @@ async def get_thread_messages(
             GmailMessage.inbox_id == chosen_inbox_id,
             GmailMessage.thread_id == thread_id,
         )
-        .order_by(GmailMessage.internal_date.asc(), GmailMessage.created_at.asc())
+        .order_by(
+            desc(GmailMessage.internal_date).nulls_last(),
+            desc(GmailMessage.created_at).nulls_last(),
+            desc(GmailMessage.message_id),
+        )
+        .limit(THREAD_MESSAGE_PAGE_SIZE + 1)
     )
-    messages = msg_rows.scalars().all()
+    newest_messages = msg_rows.scalars().all()
+    has_more = len(newest_messages) > THREAD_MESSAGE_PAGE_SIZE
+    messages = list(reversed(newest_messages[:THREAD_MESSAGE_PAGE_SIZE]))
 
     out_messages: list[dict[str, Any]] = []
     subject = "(no subject)"
@@ -2576,6 +2728,7 @@ async def get_thread_messages(
         "subject": subject,
         "last_message_timestamp": _dt_to_iso(_epoch_ms_to_dt(thread.last_internal_date)),
         "messages": out_messages,
+        "has_more": has_more,
     }
 
 
@@ -2869,10 +3022,6 @@ async def _sync_inbox(
                 end_dt=sync_end,
                 max_messages=INITIAL_SYNC_MAX_MESSAGES,
             )
-            state.anchor_history_id = profile_history_id
-            state.latest_history_id = profile_history_id
-            state.last_history_id = profile_history_id
-
             total_messages = len(message_ids)
             oldest_synced_ms: int | None = None
             for idx, msg_id in enumerate(message_ids, start=1):
@@ -2924,6 +3073,12 @@ async def _sync_inbox(
                     state.oldest_internal_date = oldest_synced_ms
             elif state.oldest_internal_date is None:
                 state.oldest_internal_date = int(sync_start.timestamp() * 1000)
+            # Advance the history anchor only after the whole window is
+            # mirrored; a crash mid-run must retry the window instead of
+            # starting a delta that skips the unprocessed messages.
+            state.anchor_history_id = profile_history_id
+            state.latest_history_id = profile_history_id
+            state.last_history_id = profile_history_id
         finally:
             await _set_initial_list_sync_state(inbox.id, False)
 
@@ -3051,9 +3206,31 @@ async def _backfill_older_window(
         max_messages=BACKFILL_SYNC_MAX_MESSAGES,
     )
 
-    oldest_synced_ms: int | None = None
+    # A restarted backfill re-lists the same window; skip messages already
+    # mirrored so the retry only pays for the remaining work and the window
+    # still advances exactly as if the interrupted run had finished.
     total_messages = len(message_ids)
-    for idx, msg_id in enumerate(message_ids, start=1):
+    existing_internal_dates: dict[str, int | None] = {}
+    for start in range(0, len(message_ids), 500):
+        chunk = message_ids[start:start + 500]
+        if not chunk:
+            continue
+        rows = await db.execute(
+            select(GmailMessage.message_id, GmailMessage.internal_date).where(
+                GmailMessage.inbox_id == inbox.id,
+                GmailMessage.message_id.in_(chunk),
+            )
+        )
+        for row in rows.all():
+            existing_internal_dates[str(row[0])] = row[1]
+
+    oldest_synced_ms: int | None = None
+    for processed, msg_id in enumerate(message_ids, start=1):
+        if msg_id in existing_internal_dates:
+            existing_ms = existing_internal_dates[msg_id]
+            if existing_ms is not None:
+                oldest_synced_ms = existing_ms if oldest_synced_ms is None else min(oldest_synced_ms, existing_ms)
+            continue
         try:
             payload = await _gmail_call_with_refresh(db, account, _gmail_get_message, msg_id)
         except GmailAPIError as exc:
@@ -3071,13 +3248,13 @@ async def _backfill_older_window(
         if row.internal_date is not None:
             oldest_synced_ms = row.internal_date if oldest_synced_ms is None else min(oldest_synced_ms, row.internal_date)
 
-        if idx % FULL_SYNC_PROGRESS_COMMIT_INTERVAL == 0:
+        if processed % FULL_SYNC_PROGRESS_COMMIT_INTERVAL == 0:
             state.last_sync_at = time_provider.utcnow()
             await db.commit()
             log.info(
                 "Unibox backfill progress inbox_id=%s processed=%s/%s",
                 inbox.id,
-                idx,
+                processed,
                 total_messages,
             )
 
@@ -3188,10 +3365,83 @@ async def _release_hydration_inflight(inbox_id: int) -> None:
         _inflight_hydration_inboxes.discard(inbox_id)
 
 
+_provider_sync_semaphores: "weakref.WeakKeyDictionary[Any, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _provider_sync_semaphore() -> asyncio.Semaphore:
+    """One provider-sync semaphore per running event loop."""
+    loop = asyncio.get_running_loop()
+    sem = _provider_sync_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(UNIBOX_SYNC_CONCURRENCY)
+        _provider_sync_semaphores[loop] = sem
+    return sem
+
+
+async def run_inboxes_bounded(
+    inbox_ids,
+    worker,
+    *,
+    concurrency: int | None = None,
+    batch_size: int | None = None,
+) -> tuple[int, list[int]]:
+    """Run ``worker(inbox_id)`` for every inbox with bounded concurrency.
+
+    Inboxes are processed in batches so a thousand-inbox account never builds a
+    thousand pending tasks. A failing inbox (exception or falsy result) is
+    recorded and does not abort the rest of the run.
+    """
+    ids = [int(i) for i in inbox_ids]
+    concurrency = max(1, int(concurrency or UNIBOX_SYNC_CONCURRENCY))
+    batch_size = max(1, int(batch_size or UNIBOX_SYNC_BATCH_SIZE))
+    sem = asyncio.Semaphore(concurrency)
+    succeeded = 0
+    failed: list[int] = []
+
+    async def _one(inbox_id: int) -> bool:
+        async with sem:
+            try:
+                return bool(await worker(inbox_id))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Unibox inbox task failed inbox_id=%s", inbox_id)
+                return False
+
+    for start in range(0, len(ids), batch_size):
+        batch = ids[start:start + batch_size]
+        results = await asyncio.gather(*(_one(inbox_id) for inbox_id in batch), return_exceptions=True)
+        for inbox_id, result in zip(batch, results):
+            if result is True:
+                succeeded += 1
+                continue
+            if isinstance(result, BaseException):
+                log.error("Unibox inbox task crashed inbox_id=%s: %s", inbox_id, result)
+            failed.append(inbox_id)
+    return succeeded, failed
+
+
+async def _syncable_inbox_ids() -> list[int]:
+    async with AsyncSessionLocal() as db:
+        rows = await db.execute(
+            select(Inbox.id)
+            .where(Inbox.provider.in_(["gmail", "office365", "smtp"]))
+            .order_by(Inbox.id)
+        )
+        return [int(row[0]) for row in rows.all()]
+
+
 async def sync_single_inbox(inbox_id: int, reason: str = "scheduled") -> bool:
     if not await _acquire_inflight(inbox_id):
         return False
+    try:
+        async with _provider_sync_semaphore():
+            return await _sync_single_inbox_locked(inbox_id, reason)
+    finally:
+        await _release_inflight(inbox_id)
 
+
+async def _sync_single_inbox_locked(inbox_id: int, reason: str) -> bool:
     touched: set[tuple[int, str]] = set()
     hydrate_thread_ids: set[str] = set()
     try:
@@ -3213,8 +3463,6 @@ async def sync_single_inbox(inbox_id: int, reason: str = "scheduled") -> bool:
     except Exception:
         log.exception("Failed unibox sync for inbox_id=%s reason=%s", inbox_id, reason)
         return False
-    finally:
-        await _release_inflight(inbox_id)
 
     if hydrate_thread_ids:
         await queue_thread_hydration_for_inbox(
@@ -3244,7 +3492,21 @@ async def backfill_single_inbox(
 ) -> bool:
     if not await _acquire_inflight(inbox_id):
         return False
+    try:
+        async with _provider_sync_semaphore():
+            return await _backfill_single_inbox_locked(
+                inbox_id, window_days=window_days, reason=reason
+            )
+    finally:
+        await _release_inflight(inbox_id)
 
+
+async def _backfill_single_inbox_locked(
+    inbox_id: int,
+    *,
+    window_days: int,
+    reason: str,
+) -> bool:
     touched: set[tuple[int, str]] = set()
     try:
         async with AsyncSessionLocal() as db:
@@ -3267,8 +3529,6 @@ async def backfill_single_inbox(
     except Exception:
         log.exception("Failed unibox backfill for inbox_id=%s reason=%s", inbox_id, reason)
         return False
-    finally:
-        await _release_inflight(inbox_id)
 
     for i_id, thread_id in touched:
         await unibox_events.publish(
@@ -3284,20 +3544,35 @@ async def backfill_single_inbox(
 
 
 async def sync_all_inboxes(reason: str = "scheduled") -> int:
-    async with AsyncSessionLocal() as db:
-        rows = await db.execute(select(Inbox.id).where(Inbox.provider.in_(["gmail", "office365", "smtp"])))
-        inbox_ids = [row[0] for row in rows.all()]
+    inbox_ids = await _syncable_inbox_ids()
+    succeeded, failed = await run_inboxes_bounded(
+        inbox_ids, lambda inbox_id: sync_single_inbox(inbox_id, reason=reason)
+    )
+    if failed:
+        log.warning(
+            "Unibox sync finished with failures reason=%s synced=%s failed=%s failed_ids=%s",
+            reason,
+            succeeded,
+            len(failed),
+            failed[:50],
+        )
+    return succeeded
 
-    synced = 0
-    for inbox_id in inbox_ids:
-        ok = await sync_single_inbox(inbox_id, reason=reason)
-        if ok:
-            synced += 1
-    return synced
+
+_bulk_sync_inflight = False
+_bulk_backfill_inflight = False
 
 
 async def run_unibox_sync_job() -> None:
-    count = await sync_all_inboxes(reason="scheduled")
+    global _bulk_sync_inflight
+    if _bulk_sync_inflight:
+        log.info("Skipping periodic unibox sync: a bulk run is already in progress")
+        return
+    _bulk_sync_inflight = True
+    try:
+        count = await sync_all_inboxes(reason="scheduled")
+    finally:
+        _bulk_sync_inflight = False
     log.info("Periodic unibox sync finished: synced=%s", count)
 
 
@@ -3310,7 +3585,14 @@ async def queue_sync_for_inbox(inbox_id: int, reason: str = "push") -> None:
 
 async def queue_sync_for_all_inboxes(reason: str = "startup") -> None:
     async def _runner() -> None:
-        await sync_all_inboxes(reason=reason)
+        global _bulk_sync_inflight
+        if _bulk_sync_inflight:
+            return
+        _bulk_sync_inflight = True
+        try:
+            await sync_all_inboxes(reason=reason)
+        finally:
+            _bulk_sync_inflight = False
 
     asyncio.create_task(_runner())
 
@@ -3333,60 +3615,37 @@ async def queue_backfill_for_all_inboxes(
     reason: str = "manual-backfill",
 ) -> None:
     async def _runner() -> None:
-        async with AsyncSessionLocal() as db:
-            rows = await db.execute(select(Inbox.id).where(Inbox.provider.in_(["gmail", "office365", "smtp"])))
-            inbox_ids = [row[0] for row in rows.all()]
-        for inbox_id in inbox_ids:
-            await backfill_single_inbox(inbox_id, window_days=window_days, reason=reason)
+        global _bulk_backfill_inflight
+        if _bulk_backfill_inflight:
+            return
+        _bulk_backfill_inflight = True
+        try:
+            inbox_ids = await _syncable_inbox_ids()
+            succeeded, failed = await run_inboxes_bounded(
+                inbox_ids,
+                lambda inbox_id: backfill_single_inbox(
+                    inbox_id, window_days=window_days, reason=reason
+                ),
+            )
+            if failed:
+                log.warning(
+                    "Unibox backfill finished with failures reason=%s synced=%s failed=%s failed_ids=%s",
+                    reason,
+                    succeeded,
+                    len(failed),
+                    failed[:50],
+                )
+        finally:
+            _bulk_backfill_inflight = False
 
     asyncio.create_task(_runner())
 
 
-# ---------------------------------------------------------------------------
 # Office 365 / Microsoft Graph sync implementation
 # ---------------------------------------------------------------------------
 
 GRAPH_API_BASE = "https://graph.microsoft.com/v1.0"
 O365_SYNC_WINDOW_DAYS = 7
-
-
-def _graph_request_json(
-    method: str,
-    url: str,
-    access_token: str,
-    *,
-    params: dict[str, Any] | None = None,
-    payload: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Make an HTTP request to Microsoft Graph API and return JSON."""
-    if params:
-        encoded = urllib.parse.urlencode(params, doseq=True)
-        url = f"{url}?{encoded}"
-
-    body = None
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Accept": "application/json",
-    }
-    if payload is not None:
-        body = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-
-    req = urllib.request.Request(url=url, data=body, method=method, headers=headers)
-
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as exc:
-        body_text = ""
-        try:
-            body_text = exc.read().decode("utf-8")
-        except Exception:
-            body_text = str(exc)
-        raise GmailAPIError(exc.code, body_text) from exc
-    except Exception as exc:
-        raise GmailAPIError(0, str(exc)) from exc
 
 
 def _graph_list_messages(

@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import os
 import random
 import re
 import secrets
@@ -34,7 +35,6 @@ from app.models import (
     GmailAccount,
     Office365Account,
     LeadUnsubscribeToken,
-    GmailMessage,
     Office365Message,
     CustomEmailOverride,
 )
@@ -48,6 +48,18 @@ from app.campaign_lead_status import campaign_lead_may_receive_sends
 from app import pre_send_hook
 
 log = logging.getLogger(__name__)
+
+
+async def _enqueue_scoped_recalculation(campaign_ids) -> None:
+    """Enqueue one scoped (per-campaign) recalculation per id; never a full rebuild."""
+    from app.durable_jobs import enqueue_job_in_new_session
+
+    for cid in sorted({int(c) for c in campaign_ids if c is not None}):
+        await enqueue_job_in_new_session(
+            "recalculate_campaign",
+            payload={"campaign_id": cid},
+            dedupe_key=f"recalculate_campaign:{cid}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +275,8 @@ async def run_send_job():
 
     async with AsyncSessionLocal() as session:
         today = now.date()
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
 
         result = await session.execute(select(Inbox).where(Inbox.paused == False))  # noqa: E712
         inboxes = result.scalars().all()
@@ -292,7 +306,8 @@ async def run_send_job():
                 select(func.count(EmailLog.id))
                 .where(
                     EmailLog.inbox_id == inbox.id,
-                    func.date(EmailLog.sent_at) == today,
+                    EmailLog.sent_at >= day_start,
+                    EmailLog.sent_at < day_end,
                 )
             )
             already_sent = sent_count_result.scalar() or 0
@@ -311,7 +326,8 @@ async def run_send_job():
                 .options(selectinload(Sequence.variants))
                 .where(
                     QueueSlot.inbox_id == inbox.id,
-                    func.date(QueueSlot.scheduled_date) == today,
+                    QueueSlot.scheduled_date >= day_start,
+                    QueueSlot.scheduled_date < day_end,
                     QueueSlot.scheduled_date <= now,
                 )
                 .order_by(QueueSlot.scheduled_date, QueueSlot.position_in_day)
@@ -324,42 +340,19 @@ async def run_send_job():
                     # work should not emit repeated daily_limit safeguards.
                     continue
                 # we would break the daily limit even before sending a single
-                # message; try a recalculation to redistribute, then report.
-                log.warning("Daily limit hit for inbox %s; attempting recalculation", inbox.email)
+                # message; enqueue a scoped recalculation to redistribute
+                # (never an inline full rebuild), then report.
+                log.warning("Daily limit hit for inbox %s; queueing scoped recalculation", inbox.email)
                 try:
-                    from app.routers.schedule import recalculate_all_campaigns
-                    await recalculate_all_campaigns(session)
-                    # Re-check after recalculation
-                    recheck = await session.execute(
-                        select(func.count(EmailLog.id)).where(
-                            EmailLog.inbox_id == inbox.id,
-                            func.date(EmailLog.sent_at) == today,
-                        )
-                    )
-                    still_over = (recheck.scalar() or 0) >= max_per_day
-                    if still_over:
-                        await fire_webhook_event(
-                            session, "daily_limit",
-                            {"inbox_id": inbox.id, "inbox_email": inbox.email, "date": str(today),
-                             "recalculated": True, "resolved": False},
-                        )
-                    else:
-                        await fire_webhook_event(
-                            session, "daily_limit",
-                            {"inbox_id": inbox.id, "inbox_email": inbox.email, "date": str(today),
-                             "recalculated": True, "resolved": True,
-                             "message": "Daily limit was hit but resolved after recalculation"},
-                        )
-                        # Update quota_remaining after recalc
-                        quota_remaining = max_per_day - (recheck.scalar() or 0)
-                        if quota_remaining > 0:
-                            continue  # retry this inbox with fresh capacity
+                    _campaign_ids = sorted({c.id for _s, _cl, c, _l, _seq in rows})
+                    await _enqueue_scoped_recalculation(_campaign_ids)
                 except Exception as e:
-                    log.error("Recalculation after daily_limit failed: %s", e)
-                    await fire_webhook_event(
-                        session, "daily_limit",
-                        {"inbox_id": inbox.id, "inbox_email": inbox.email, "date": str(today)},
-                    )
+                    log.error("Queueing scoped recalc after daily_limit failed: %s", e)
+                await fire_webhook_event(
+                    session, "daily_limit",
+                    {"inbox_id": inbox.id, "inbox_email": inbox.email, "date": str(today),
+                     "recalculated": True, "resolved": False, "recalc_queued": True},
+                )
                 continue
 
             if not rows:
@@ -450,49 +443,20 @@ async def run_send_job():
                     required = timedelta(minutes=inbox.wait_minutes_between)
                     # allow up to 20 second of slack before firing rate_limit
                     if delta + timedelta(seconds=20) < required:
-                        # Try recalculation to spread slots out
+                        # Enqueue a scoped recalculation to spread slots out
+                        # (never an inline full rebuild); do not await it.
                         try:
-                            from app.routers.schedule import recalculate_all_campaigns
-                            await recalculate_all_campaigns(session)
-                            # Re-fetch the last sent time after recalc
-                            recheck_res = await session.execute(
-                                select(EmailLog.sent_at)
-                                .where(EmailLog.inbox_id == inbox.id)
-                                .order_by(EmailLog.sent_at.desc())
-                                .limit(1)
-                            )
-                            new_last = recheck_res.scalar_one_or_none()
-                            new_delta = now - new_last if new_last else delta
-                            if new_delta + timedelta(seconds=20) < required:
-                                await fire_webhook_event(
-                                    session, "rate_limit",
-                                    {"inbox_id": inbox.id, "inbox_email": inbox.email,
-                                     "last_sent": (new_last or last_sent_time).isoformat(),
-                                     "now": now.isoformat(),
-                                     "wait_minutes": inbox.wait_minutes_between,
-                                     "recalculated": True, "resolved": False},
-                                )
-                            else:
-                                await fire_webhook_event(
-                                    session, "rate_limit",
-                                    {"inbox_id": inbox.id, "inbox_email": inbox.email,
-                                     "last_sent": (new_last or last_sent_time).isoformat(),
-                                     "now": now.isoformat(),
-                                     "wait_minutes": inbox.wait_minutes_between,
-                                     "recalculated": True, "resolved": True,
-                                     "message": "Rate limit was hit but resolved after recalculation"},
-                                )
-                                last_sent_time = new_last
-                                continue  # try next slot
+                            await _enqueue_scoped_recalculation([campaign.id])
                         except Exception as e:
-                            log.error("Recalculation after rate_limit failed: %s", e)
-                            await fire_webhook_event(
-                                session, "rate_limit",
-                                {"inbox_id": inbox.id, "inbox_email": inbox.email,
-                                 "last_sent": last_sent_time.isoformat(),
-                                 "now": now.isoformat(),
-                                 "wait_minutes": inbox.wait_minutes_between},
-                            )
+                            log.error("Queueing scoped recalc after rate_limit failed: %s", e)
+                        await fire_webhook_event(
+                            session, "rate_limit",
+                            {"inbox_id": inbox.id, "inbox_email": inbox.email,
+                             "last_sent": last_sent_time.isoformat(),
+                             "now": now.isoformat(),
+                             "wait_minutes": inbox.wait_minutes_between,
+                             "recalculated": True, "resolved": False, "recalc_queued": True},
+                        )
                         break
                 if getattr(campaign, 'paused', False):
                     continue  # Skip paused campaigns
@@ -1203,6 +1167,57 @@ async def run_send_job():
 # Per-slot job: fired by APScheduler at the slot's exact scheduled_date
 # ---------------------------------------------------------------------------
 
+# Queue rule #5 (docs/QUEUE_RULES.md — no capacity abuse): concurrent dispatch
+# must never exceed a inbox's effective daily limit or min-gap.  Cap concurrent
+# sends and serialize per inbox; quota + rate checks re-run under the lock
+# (check-then-act across parallel slots is not enough).
+SEND_DISPATCH_CONCURRENCY = max(1, int(os.environ.get("QUICKLY_MAX_CONCURRENT_SENDS", "8")))
+
+
+def _send_dispatch_semaphore() -> asyncio.Semaphore:
+    """Per-loop semaphore: a module-level one binds to whichever loop first used it."""
+    loop = asyncio.get_running_loop()
+    semaphore = getattr(loop, "_quickly_send_dispatch_semaphore", None)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(SEND_DISPATCH_CONCURRENCY)
+        loop._quickly_send_dispatch_semaphore = semaphore
+    return semaphore
+
+
+def _inbox_send_lock(inbox_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = getattr(loop, "_quickly_inbox_send_locks", None)
+    if locks is None:
+        locks = {}
+        loop._quickly_inbox_send_locks = locks
+    lock = locks.get(inbox_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[inbox_id] = lock
+    return lock
+
+
+async def _acquire_send_advisory_lock(session: AsyncSession, inbox_id: int) -> None:
+    """Cross-process per-inbox serialization (Postgres advisory xact lock)."""
+    try:
+        bind = session.bind
+    except Exception:
+        bind = None
+    if bind is not None and bind.dialect.name == "postgresql":
+        from sqlalchemy import text as _sa_text
+
+        await session.execute(
+            _sa_text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"quickly:send_inbox:{inbox_id}"},
+        )
+
+
+async def _peek_slot_inbox_id(slot_id: int):
+    async with AsyncSessionLocal() as session:
+        row = await session.execute(select(QueueSlot.inbox_id).where(QueueSlot.id == slot_id))
+        return row.scalar_one_or_none()
+
+
 async def send_slot_job(slot_id: int) -> None:
     """Send a single queue slot identified by *slot_id*.
 
@@ -1211,7 +1226,20 @@ async def send_slot_job(slot_id: int) -> None:
     applied here; a slot that cannot be sent at fire time is simply skipped –
     the slot row remains in the database so the next recalculation can
     reschedule it.
+
+    Queue rule #5: concurrent dispatches for the same inbox are serialized
+    (asyncio lock + Postgres advisory xact lock) and quota/min-gap are
+    re-checked while holding it; total concurrency is capped.
     """
+    inbox_id = await _peek_slot_inbox_id(slot_id)
+    if inbox_id is None:
+        log.info("send_slot_job: slot %d not found – already sent or cancelled", slot_id)
+        return
+    async with _inbox_send_lock(inbox_id):
+        await _send_slot_job_unlocked(slot_id)
+
+
+async def _send_slot_job_unlocked(slot_id: int) -> None:
     global last_send_job_run, last_send_job_sent_count
 
     now = time_provider.now()
@@ -1240,6 +1268,9 @@ async def send_slot_job(slot_id: int) -> None:
 
         slot, cl, campaign, lead, sequence, inbox = row
 
+        # Queue rule #5: serialize capacity checks + send per inbox.
+        await _acquire_send_advisory_lock(session, inbox.id)
+
         # ── Pre-flight checks ────────────────────────────────────────────
         if inbox.paused:
             log.info("send_slot_job: inbox %s paused, skipping slot %d", inbox.email, slot_id)
@@ -1267,11 +1298,19 @@ async def send_slot_job(slot_id: int) -> None:
             return
 
         # ── Daily quota check ────────────────────────────────────────────
-        today = now.date()
+        # ``sent_at`` is UTC; comparing local time grants the tz offset as slack.
+        utc_now = time_provider.utcnow()
+        today = utc_now.date()
+        day_start = utc_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
         max_per_day = compute_effective_daily_limit(inbox)
         sent_count_res = await session.execute(
             select(func.count(EmailLog.id))
-            .where(EmailLog.inbox_id == inbox.id, func.date(EmailLog.sent_at) == today)
+            .where(
+                EmailLog.inbox_id == inbox.id,
+                EmailLog.sent_at >= day_start,
+                EmailLog.sent_at < day_end,
+            )
         )
         already_sent = sent_count_res.scalar() or 0
         if already_sent >= max_per_day:
@@ -1295,7 +1334,7 @@ async def send_slot_job(slot_id: int) -> None:
         )
         last_sent_time = last_sent_res.scalar_one_or_none()
         if last_sent_time is not None:
-            delta = now - last_sent_time
+            delta = utc_now - last_sent_time
             required = timedelta(minutes=inbox.wait_minutes_between)
             if delta + timedelta(seconds=20) < required:
                 log.info(
@@ -1969,13 +2008,77 @@ async def send_slot_job(slot_id: int) -> None:
 # consecutive scans overlapping at the 60-second boundary don't double-send.
 _pending_slot_ids: set[int] = set()
 
+# Upper bound on slots dispatched per scan tick.  Without it a backlog of tens
+# of thousands of overdue slots would be loaded and spawned in one tick.
+SLOT_SCAN_BATCH = 500
+
+# Rotation through overdue rows prevents a permanent unsendable prefix from
+# starving the rest of the backlog. Upcoming rows are always selected first.
+_overdue_scan_cursor: tuple[datetime, int, int] | None = None
+
+
+def _slot_scan_stmt(
+    now: datetime,
+    limit: int = SLOT_SCAN_BATCH,
+    exclude_ids=(),
+    *,
+    upcoming_only: bool = False,
+    overdue_only: bool = False,
+    after: tuple[datetime, int, int] | None = None,
+):
+    """Due slots for the next 60 s, ignoring paused campaigns/inboxes.
+
+    Paused flags are checked again in ``send_slot_job``; this only keeps the
+    scan from dispatching work that is certain to be skipped.  ``paused`` is
+    nullable on campaigns, and send-time truthiness treats NULL as active, so
+    the filter is ``IS NOT TRUE``.
+    """
+    conditions = [
+        QueueSlot.scheduled_date <= now + timedelta(seconds=60),
+        Campaign.paused.isnot(True),
+        Inbox.paused.isnot(True),
+    ]
+    if upcoming_only:
+        conditions.append(QueueSlot.scheduled_date > now)
+    if overdue_only:
+        conditions.append(QueueSlot.scheduled_date <= now)
+    if after is not None:
+        after_date, after_position, after_id = after
+        conditions.append(
+            (QueueSlot.scheduled_date > after_date)
+            | (
+                (QueueSlot.scheduled_date == after_date)
+                & (
+                    (QueueSlot.position_in_day > after_position)
+                    | (
+                        (QueueSlot.position_in_day == after_position)
+                        & (QueueSlot.id > after_id)
+                    )
+                )
+            )
+        )
+    stmt = (
+        select(QueueSlot.id, QueueSlot.scheduled_date, QueueSlot.position_in_day)
+        .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
+        .join(Campaign, CampaignLead.campaign_id == Campaign.id)
+        .join(Inbox, QueueSlot.inbox_id == Inbox.id)
+        .where(*conditions)
+        .order_by(QueueSlot.scheduled_date, QueueSlot.position_in_day, QueueSlot.id)
+        .limit(limit)
+    )
+    if exclude_ids:
+        stmt = stmt.where(QueueSlot.id.notin_(list(exclude_ids)))
+    return stmt
+
 
 async def _dispatch_slot(slot_id: int, delay: float) -> None:
     """Sleep for *delay* seconds then call send_slot_job.  Removes from pending set."""
     try:
         if delay > 0:
             await asyncio.sleep(delay)
-        await send_slot_job(slot_id)
+        # Queue rule #5: bound total concurrent dispatches.
+        async with _send_dispatch_semaphore():
+            await send_slot_job(slot_id)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -1987,31 +2090,61 @@ async def _dispatch_slot(slot_id: int, delay: float) -> None:
 
 
 async def run_slot_scan_job() -> None:
-    """1-minute APScheduler job with exact-second per-slot asyncio Tasks.
+    """Dispatch a bounded, fair mix of upcoming and overdue slots."""
+    global _overdue_scan_cursor
 
-    Every minute, queries slots due within the next 60 seconds and spawns a
-    lightweight ``asyncio.Task`` per slot.  Each task sleeps until the slot's
-    exact ``scheduled_date`` then calls ``send_slot_job``.
-
-    ``_pending_slot_ids`` prevents double-dispatch when two scan ticks see the
-    same slot inside their overlapping 60-second windows.
-    """
     now = time_provider.now()
-    window_end = now + timedelta(seconds=60)
-
+    pending = set(_pending_slot_ids)
     async with AsyncSessionLocal() as session:
-        due_res = await session.execute(
-            select(QueueSlot.id, QueueSlot.scheduled_date)
-            .where(QueueSlot.scheduled_date <= window_end)
-            .order_by(QueueSlot.scheduled_date, QueueSlot.position_in_day)
-        )
-        rows = due_res.all()
+        upcoming = (
+            await session.execute(
+                _slot_scan_stmt(
+                    now,
+                    limit=SLOT_SCAN_BATCH,
+                    exclude_ids=pending,
+                    upcoming_only=True,
+                )
+            )
+        ).all()
 
-    if not rows:
-        return
+        overdue = []
+        remaining = SLOT_SCAN_BATCH - len(upcoming)
+        if remaining:
+            excluded = pending | {row.id for row in upcoming}
+            overdue = (
+                await session.execute(
+                    _slot_scan_stmt(
+                        now,
+                        limit=remaining,
+                        exclude_ids=excluded,
+                        overdue_only=True,
+                        after=_overdue_scan_cursor,
+                    )
+                )
+            ).all()
+            if len(overdue) < remaining and _overdue_scan_cursor is not None:
+                excluded |= {row.id for row in overdue}
+                wrapped = (
+                    await session.execute(
+                        _slot_scan_stmt(
+                            now,
+                            limit=remaining - len(overdue),
+                            exclude_ids=excluded,
+                            overdue_only=True,
+                        )
+                    )
+                ).all()
+                overdue.extend(wrapped)
 
+    if overdue:
+        last = overdue[-1]
+        _overdue_scan_cursor = (last.scheduled_date, last.position_in_day, last.id)
+    elif not upcoming:
+        _overdue_scan_cursor = None
+
+    rows = [*upcoming, *overdue]
     dispatched = 0
-    for slot_id, scheduled_date in rows:
+    for slot_id, scheduled_date, _position in rows:
         if slot_id in _pending_slot_ids:
             continue
         delay = (scheduled_date - now).total_seconds()

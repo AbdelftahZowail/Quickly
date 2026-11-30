@@ -1,11 +1,13 @@
 """Queue slot reservation and recalculation logic."""
 import logging
+import os
 import random
 from datetime import datetime, date, time, timedelta
 from app import time as time_provider
 from typing import List, Optional, Tuple
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func, delete, exists
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, selectinload
 try:
     from zoneinfo import ZoneInfo
 except ImportError:
@@ -15,6 +17,83 @@ from app.campaign_lead_status import campaign_lead_schedule_eligibility_clause
 from app.models import Campaign, Sequence, CampaignLead, QueueSlot, Inbox, EmailLog, CampaignInbox, Lead
 
 log = logging.getLogger("quickly.queue")
+
+# Bind-parameter chunking: Postgres caps a single statement at 32,767 bound
+# parameters, so any `.in_(...)` over enrollments must be split into chunks.
+IN_CLAUSE_CHUNK_SIZE = 1000
+
+# Rolling-horizon bounds (v2 mode).  Only slots inside
+# [today, today + horizon] are materialised; extend_queue_horizon() tops up
+# the next window.  Legacy mode materialises the full 365-business-day horizon.
+QUEUE_HORIZON_ENV = "QUICKLY_QUEUE_HORIZON_DAYS"
+DEFAULT_QUEUE_HORIZON_DAYS = 45
+LEGACY_QUEUE_HORIZON_DAYS = 365
+# Rule #3 (docs/QUEUE_RULES.md): a step that cannot be placed within 365
+# business days skips the lead's remaining steps.  Evaluated at placement.
+MAX_PLACEMENT_BUSINESS_DAYS = 365
+
+
+def queue_horizon_days() -> int:
+    """Bounded rolling horizon in calendar days (env QUICKLY_QUEUE_HORIZON_DAYS)."""
+    raw = os.environ.get(QUEUE_HORIZON_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_QUEUE_HORIZON_DAYS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_QUEUE_HORIZON_DAYS
+    return max(1, value)
+
+
+def _chunked(items, size: int = IN_CLAUSE_CHUNK_SIZE):
+    """Yield successive `size`-length lists; never one giant parameter list."""
+    items = list(items)
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+async def _scheduler_mode(session: AsyncSession) -> str:
+    """Current scheduler mode; defaults to v2 when unset."""
+    try:
+        from app.queue_mode import get_mode
+
+        return await get_mode(session)
+    except Exception:
+        from app.queue_mode import MODE_V2
+
+        return MODE_V2
+
+
+def _mode_is_legacy(mode: str) -> bool:
+    from app.queue_mode import MODE_LEGACY
+
+    return mode == MODE_LEGACY
+
+
+def _horizon_end_for_mode(
+    mode: str,
+    campaign=None,
+    today: Optional[date] = None,
+) -> Optional[date]:
+    """Persistence horizon end.  None = full horizon (legacy)."""
+    if _mode_is_legacy(mode):
+        return None
+    if today is None:
+        today = _campaign_now(campaign).date() if campaign is not None else time_provider.today()
+    return today + timedelta(days=queue_horizon_days())
+
+
+def _preseed_window_end(mode: str, campaign=None, today: Optional[date] = None) -> date:
+    """Inclusive upper bound for slot reads: today + horizon."""
+    if today is None:
+        today = _campaign_now(campaign).date() if campaign is not None else time_provider.today()
+    horizon = LEGACY_QUEUE_HORIZON_DAYS if _mode_is_legacy(mode) else queue_horizon_days()
+    return today + timedelta(days=horizon)
+
+
+async def queue_horizon_end(session: AsyncSession, campaign=None) -> Optional[date]:
+    """Persistence horizon end for a scoped write in the current mode (None = full)."""
+    return _horizon_end_for_mode(await _scheduler_mode(session), campaign)
 
 
 def compute_effective_daily_limit(inbox, for_date: Optional[date] = None) -> int:
@@ -191,6 +270,9 @@ async def _next_available_send_time_today(
     start_min = _time_to_minutes(start_t)
     end_min = _time_to_minutes(end_t)
     BUFFER_MINUTES = 1
+    # An inbox may allow back-to-back sends (min gap 0); the grid still needs a
+    # non-zero step or placement divides by zero and loops forever.
+    wait_minutes = max(1, int(wait_minutes or 0))
 
     now_min = (
         _time_to_minutes(now.time()) + BUFFER_MINUTES
@@ -371,65 +453,27 @@ async def next_available_slot_position(
     return count + 1
 
 
-async def _check_all_sequences_fit(
+async def _check_next_step_fits(
     session: AsyncSession,
     start_date: date,
     sequences: List[Sequence],
     inboxes: List[Tuple[int, any, int]],  # (inbox_id, inbox_obj, wait_minutes)
-    sending_days: List[int],
     last_sent_sequence_index: int,
     cache: Optional[dict] = None,
 ) -> bool:
+    """Rule 6: only the next unsent step decides the start day.
+
+    Later steps find their own earliest day while being placed. Testing the
+    whole chain up front pushed a lead past a day that still had room.
     """
-    Lookahead check: if we schedule first sequence on start_date, 
-    will ALL follow-ups fit within inbox capacity limits?
-    Returns True if all sequences can be scheduled without exceeding any inbox's daily limit.
-    Returns False if any sequence would overflow capacity.
-    """
-    to_schedule = [
-        (i, seq)
-        for i, seq in enumerate(sequences)
-        if i > last_sent_sequence_index
-    ]
-    
-    if not to_schedule:
+    if last_sent_sequence_index + 1 >= len(sequences):
         return True
-    
-    # Simulate where each sequence would land and account for simulated inserts
-    simulated_loads = {}
-    simulated_dates = []
-    for idx, seq in to_schedule:
-        is_follow_up = (idx > 0)
-        
-        if is_follow_up and simulated_dates:
-            # Follow-up: calculate based on previous sequence's date
-            prev_date = simulated_dates[-1]
-            wait_days = seq.wait_days_after_previous
-            current_date = next_business_date(prev_date, sending_days, wait_days)
-        else:
-            # First sequence: use the provided start_date
-            current_date = start_date
-        
-        simulated_dates.append(current_date)
-        
-        # Check if ANY inbox has capacity on this date (including simulated loads)
-        has_capacity = False
-        for inbox_id, inbox_obj, _ in inboxes:
-            # Use the date-specific warmup limit for accurate capacity checking
-            max_per_day = compute_effective_daily_limit(inbox_obj, current_date)
-            count = await count_slots_on_date(session, inbox_id, current_date, cache)
-            simulated_key = (inbox_id, current_date)
-            simulated_count = simulated_loads.get(simulated_key, 0)
-            if (count + simulated_count) < max_per_day:
-                has_capacity = True
-                simulated_loads[simulated_key] = simulated_count + 1
-                break
-        
-        if not has_capacity:
-            # This date is at full capacity for all inboxes
-            return False
-    
-    return True
+    for inbox_id, inbox_obj, _ in inboxes:
+        max_per_day = compute_effective_daily_limit(inbox_obj, start_date)
+        count = await count_slots_on_date(session, inbox_id, start_date, cache)
+        if count < max_per_day:
+            return True
+    return False
 
 
 async def _pick_inbox_with_capacity(
@@ -462,12 +506,16 @@ async def reserve_slots_for_lead(
     last_sent_sequence_index: int = -1,
     forced_inbox_id: Optional[int] = None,  # Force specific inbox (for recalculation)
     cache: Optional[dict] = None,  # Slot count cache for performance
+    horizon_end: Optional[date] = None,  # v2 bounded horizon: persist slots with date <= horizon_end only
+    skip_inbox_persistence_lookup: bool = False,  # caller already batch-loaded inbox persistence
 ) -> None:
     """
     Reserve queue slots for one campaign_lead.
     Each slot is assigned to an inbox that has capacity that day.
     Implements inbox persistence: once a lead is contacted with an inbox, always use that inbox.
     forced_inbox_id: If provided, skip inbox persistence check and use this inbox.
+    horizon_end: bounded rolling horizon — slots past this date are not persisted,
+    but placement (incl. rule #3) is still evaluated in full; ``extend_queue_horizon`` tops up.
     """
     sending_days = campaign.sending_days or [0, 1, 2, 3, 4]
     if not inboxes:
@@ -490,7 +538,7 @@ async def reserve_slots_for_lead(
     available_inbox_ids = [inbox[0] for inbox in inboxes]
     preferred_inbox_id = forced_inbox_id  # Use forced inbox if provided
     
-    if preferred_inbox_id is None:
+    if preferred_inbox_id is None and not skip_inbox_persistence_lookup:
         # Check if this lead was already contacted
         preferred_inbox_id = await _get_preferred_inbox_for_lead(
             session, lead_id, campaign.id, available_inbox_ids, campaign_lead_id
@@ -527,8 +575,8 @@ async def reserve_slots_for_lead(
     sending_end = campaign.sending_hours_end or "17:00"
     end_time = _parse_time(sending_end)
 
-    # LOOKAHEAD OPTIMIZATION for new leads:
-    # Find a start date (and inbox, if needed) where all follow-ups fit without exceeding capacity.
+    # Start-day choice for new leads: the first unsent step decides (rule 6);
+    # later steps pick their own day as they are placed.
     if last_sent_sequence_index == -1 and len(to_schedule) > 1:
         lookahead_attempts = 0
         max_lookahead_attempts = 30  # Try up to 30 days ahead
@@ -537,9 +585,9 @@ async def reserve_slots_for_lead(
         while lookahead_attempts < max_lookahead_attempts:
             fit_found = False
             if locked_inbox_id is not None:
-                fit_found = await _check_all_sequences_fit(
+                fit_found = await _check_next_step_fits(
                     session, current_date, sequences, inboxes,
-                    sending_days, last_sent_sequence_index, cache
+                    last_sent_sequence_index, cache
                 )
             else:
                 # Rotate starting inbox by campaign_lead_id so consecutive leads
@@ -547,9 +595,9 @@ async def reserve_slots_for_lead(
                 start_idx = campaign_lead_id % len(inboxes)
                 rotated = inboxes[start_idx:] + inboxes[:start_idx]
                 for candidate in rotated:
-                    if await _check_all_sequences_fit(
+                    if await _check_next_step_fits(
                         session, current_date, sequences, [candidate],
-                        sending_days, last_sent_sequence_index, cache
+                        last_sent_sequence_index, cache
                     ):
                         locked_inbox_id = candidate[0]
                         inboxes = [candidate]
@@ -604,7 +652,8 @@ async def reserve_slots_for_lead(
                 current_date = next_business_date(today, sending_days, 0)
 
         safety = 0
-        while safety < 365:
+        scheduled = False
+        while safety < MAX_PLACEMENT_BUSINESS_DAYS:
             safety += 1
             candidate_inboxes = inboxes
             if locked_inbox_id is not None:
@@ -755,31 +804,35 @@ async def reserve_slots_for_lead(
                     scheduled_dt = _to_utc_naive(jittered_local_dt, campaign)
                     local_send_minutes = est_t.hour * 60 + est_t.minute
 
-                slot = QueueSlot(
-                    campaign_lead_id=campaign_lead_id,
-                    inbox_id=inbox_id,
-                    sequence_index=idx,
-                    scheduled_date=scheduled_dt,
-                    position_in_day=pos,
-                )
-                session.add(slot)
-                # Update caches immediately (count + scheduled times).
-                # Always store campaign-local minutes in the time cache so that
-                # _next_available_send_time_today can detect conflicts for
-                # subsequent leads before the session is flushed.
-                if cache is not None:
-                    cache_key = (inbox_id, current_date)
-                    cache[cache_key] = cache.get(cache_key, pos - 1) + 1
-                    time_key = ("times", inbox_id, current_date)
-                    if time_key not in cache:
-                        cache[time_key] = set()
-                    cache[time_key].add(local_send_minutes)
-                    # Store jittered local datetime so subsequent slots in this
-                    # bulk run chain off the real previous send time, not the grid.
-                    cache[("last_dt", inbox_id, current_date)] = jittered_local_dt
-                else:
-                    # Without cache, must flush for subsequent queries to see this slot
-                    await session.flush()
+                # Bounded horizon (v2): placement is still evaluated in full,
+                # but slots past horizon_end are not materialised.
+                emit_slot = horizon_end is None or current_date <= horizon_end
+                if emit_slot:
+                    slot = QueueSlot(
+                        campaign_lead_id=campaign_lead_id,
+                        inbox_id=inbox_id,
+                        sequence_index=idx,
+                        scheduled_date=scheduled_dt,
+                        position_in_day=pos,
+                    )
+                    session.add(slot)
+                    # Update caches immediately (count + scheduled times).
+                    # Always store campaign-local minutes in the time cache so that
+                    # _next_available_send_time_today can detect conflicts for
+                    # subsequent leads before the session is flushed.
+                    if cache is not None:
+                        cache_key = (inbox_id, current_date)
+                        cache[cache_key] = cache.get(cache_key, pos - 1) + 1
+                        time_key = ("times", inbox_id, current_date)
+                        if time_key not in cache:
+                            cache[time_key] = set()
+                        cache[time_key].add(local_send_minutes)
+                        # Store jittered local datetime so subsequent slots in this
+                        # bulk run chain off the real previous send time, not the grid.
+                        cache[("last_dt", inbox_id, current_date)] = jittered_local_dt
+                    else:
+                        # Without cache, must flush for subsequent queries to see this slot
+                        await session.flush()
                 # log.info(
                 #     "  -> slot created: seq=%d date=%s inbox=%d pos=%d local=%s utc=%s",
                 #     idx, current_date, inbox_id, pos,
@@ -790,6 +843,7 @@ async def reserve_slots_for_lead(
                 # Update round-robin index
                 inbox_tuple = next(i for i in inboxes if i[0] == inbox_id)
                 round_robin = (inboxes.index(inbox_tuple) + 1) % len(inboxes)
+                scheduled = True
                 break
             
             # Advance to next business day (for both first emails and follow-ups)
@@ -797,12 +851,15 @@ async def reserve_slots_for_lead(
             while current_date.weekday() not in sending_days:
                 current_date += timedelta(days=1)
 
-        if safety >= 365:
+        if not scheduled:
+            # A later step without this one would send into a thread that never
+            # started, so the whole remaining sequence is abandoned.
             log.warning(
                 "reserve_slots_for_lead: safety limit exhausted for cl=%s seq=%d date=%s; "
-                "slot skipped — verify campaign sending_days configuration",
+                "remaining steps skipped — verify campaign sending_days configuration",
                 campaign_lead_id, idx, current_date,
             )
+            break
 
     log.info("reserve_slots_for_lead: done, created %d slots", len(scheduled_dates))
 
@@ -853,16 +910,17 @@ async def _get_asap_ready_sequences_for_leads(
     pers_seq_ids = {s.id for s in pers_seqs}
     cl_ids = [cl.id for cl in campaign_leads]
 
-    ov_result = await session.execute(
-        select(CustomEmailOverride.campaign_lead_id, CustomEmailOverride.sequence_id)
-        .where(
-            CustomEmailOverride.campaign_lead_id.in_(cl_ids),
-            CustomEmailOverride.sequence_id.in_(pers_seq_ids),
-        )
-    )
     override_map: dict[int, set[int]] = {}
-    for clid, sid in ov_result.all():
-        override_map.setdefault(clid, set()).add(sid)
+    for _chunk in _chunked(cl_ids, IN_CLAUSE_CHUNK_SIZE):
+        ov_result = await session.execute(
+            select(CustomEmailOverride.campaign_lead_id, CustomEmailOverride.sequence_id)
+            .where(
+                CustomEmailOverride.campaign_lead_id.in_(_chunk),
+                CustomEmailOverride.sequence_id.in_(pers_seq_ids),
+            )
+        )
+        for clid, sid in ov_result.all():
+            override_map.setdefault(clid, set()).add(sid)
 
     result: dict[int, list[Sequence]] = {}
     for cl in campaign_leads:
@@ -915,6 +973,80 @@ async def _fetch_campaign_scheduling_data(
     return (campaign, inboxes, sequences)
 
 
+
+
+async def _batch_preferred_inboxes(
+    session: AsyncSession,
+    campaign_leads: list,
+    available_inbox_ids: List[int],
+) -> dict:
+    """Batch inbox-persistence lookup → {cl.id: inbox_id} (no per-lead N+1).
+
+    Preferred inbox = most recent sent email inbox for the (lead, campaign),
+    falling back to the lead's first existing queue-slot inbox; only inboxes in
+    ``available_inbox_ids`` are returned.  Sent email outranks a pending slot.
+    """
+    cl_ids = [cl.id for cl in campaign_leads]
+    lead_ids = [cl.lead_id for cl in campaign_leads]
+    if not cl_ids:
+        return {}
+    campaign_id = campaign_leads[0].campaign_id
+
+    pref_log: dict = {}
+    for chunk in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+        rn = (
+            func.row_number()
+            .over(
+                partition_by=EmailLog.lead_id,
+                order_by=(EmailLog.sent_at.desc(), EmailLog.id.desc()),
+            )
+            .label("rn")
+        )
+        newest = (
+            select(EmailLog.lead_id, EmailLog.inbox_id, rn)
+            .where(
+                EmailLog.lead_id.in_(chunk),
+                EmailLog.campaign_id == campaign_id,
+                EmailLog.inbox_id.isnot(None),
+            )
+            .subquery()
+        )
+        rows = await session.execute(
+            select(newest.c.lead_id, newest.c.inbox_id).where(newest.c.rn == 1)
+        )
+        for r in rows.all():
+            pref_log[r.lead_id] = r.inbox_id
+
+    pref_slot: dict = {}
+    for chunk in _chunked(cl_ids, IN_CLAUSE_CHUNK_SIZE):
+        rn = (
+            func.row_number()
+            .over(
+                partition_by=QueueSlot.campaign_lead_id,
+                order_by=(QueueSlot.sequence_index.asc(), QueueSlot.id.asc()),
+            )
+            .label("rn")
+        )
+        first = (
+            select(QueueSlot.campaign_lead_id, QueueSlot.inbox_id, rn)
+            .where(QueueSlot.campaign_lead_id.in_(chunk))
+            .subquery()
+        )
+        rows = await session.execute(
+            select(first.c.campaign_lead_id, first.c.inbox_id).where(first.c.rn == 1)
+        )
+        for r in rows.all():
+            pref_slot[r.campaign_lead_id] = r.inbox_id
+
+    avail = set(available_inbox_ids)
+    result: dict = {}
+    for cl in campaign_leads:
+        ibx = pref_log.get(cl.lead_id)
+        if ibx is None or ibx not in avail:
+            ibx = pref_slot.get(cl.id)
+        if ibx is not None and ibx in avail:
+            result[cl.id] = ibx
+    return result
 
 
 async def reserve_slots_for_new_leads_bulk(
@@ -970,13 +1102,15 @@ async def reserve_slots_for_new_leads_bulk(
     # ── Step 2: fetch CampaignLead rows schedulable under the same rules as
     #     ``recalculate_all_campaigns`` / the send job ───────────────────────
     _elig = campaign_lead_schedule_eligibility_clause()
-    cl_result = await session.execute(
-        select(CampaignLead)
-        .join(Lead, CampaignLead.lead_id == Lead.id)
-        .join(Campaign, Campaign.id == CampaignLead.campaign_id)
-        .where(CampaignLead.id.in_(campaign_lead_ids), _elig)
-    )
-    campaign_leads = list(cl_result.scalars().all())
+    campaign_leads = []
+    for _chunk in _chunked(campaign_lead_ids, IN_CLAUSE_CHUNK_SIZE):
+        cl_result = await session.execute(
+            select(CampaignLead)
+            .join(Lead, CampaignLead.lead_id == Lead.id)
+            .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+            .where(CampaignLead.id.in_(_chunk), _elig)
+        )
+        campaign_leads.extend(cl_result.scalars().all())
 
     if not campaign_leads:
         log.warning(
@@ -990,59 +1124,9 @@ async def reserve_slots_for_new_leads_bulk(
             len(campaign_lead_ids) - len(campaign_leads),
         )
 
-    # ── Step 3: pre-seed cache from existing slots (single bulk query) ────────
+    # ── Step 3: pre-seed cache (bounded inbox set + window, SQL-aggregated) ──
     inbox_ids = [i[0] for i in inboxes]
-    slot_cache: dict = {}
-
-    if inbox_ids:
-        preseed_result = await session.execute(
-            select(QueueSlot.inbox_id, QueueSlot.scheduled_date)
-            .where(
-                QueueSlot.inbox_id.in_(inbox_ids),
-                QueueSlot.scheduled_date >= datetime.combine(time_provider.today(), time(0, 0)),
-            )
-        )
-        # Pre-seed with campaign-local dates/times so the time cache is
-        # consistent with the local-minute values written by reserve_slots_for_lead.
-        _preseed_tz = _get_tz(getattr(campaign, "timezone", None))
-        for row in preseed_result.all():
-            dt = row.scheduled_date
-            if _preseed_tz and ZoneInfo:
-                dt_local = dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(_preseed_tz).replace(tzinfo=None)
-            else:
-                dt_local = dt
-            day_local = dt_local.date() if isinstance(dt_local, datetime) else dt_local
-            # count cache (keyed by campaign-local date)
-            count_key = (row.inbox_id, day_local)
-            slot_cache[count_key] = slot_cache.get(count_key, 0) + 1
-            # time cache (campaign-local minutes)
-            time_key = ("times", row.inbox_id, day_local)
-            if time_key not in slot_cache:
-                slot_cache[time_key] = set()
-            slot_cache[time_key].add(dt_local.hour * 60 + dt_local.minute)
-            # Track the latest actual datetime per inbox/day so new slots chain
-            # off the real previous send time (including sub-minute jitter seconds)
-            # rather than a minute-floored grid estimate.
-            last_dt_key = ("last_dt", row.inbox_id, day_local)
-            if last_dt_key not in slot_cache or dt_local > slot_cache[last_dt_key]:
-                slot_cache[last_dt_key] = dt_local
-
-        # Also count today's emails already sent (QueueSlots are deleted post-send).
-        # Without this the bulk new-lead scheduler treats those slots as free and
-        # schedules past the daily limit.
-        _today = _campaign_now(campaign).date()
-        today_sent_result = await session.execute(
-            select(EmailLog.inbox_id, func.count(EmailLog.id).label("sent_count"))
-            .where(
-                EmailLog.inbox_id.in_(inbox_ids),
-                EmailLog.sent_at >= datetime.combine(_today, time(0, 0)),
-            )
-            .group_by(EmailLog.inbox_id)
-        )
-        for row in today_sent_result.all():
-            count_key = (row.inbox_id, _today)
-            slot_cache[count_key] = slot_cache.get(count_key, 0) + row.sent_count
-
+    slot_cache: dict = await _preseed_slot_cache(session, inbox_ids, campaign)
     slot_cache[("_preseeded",)] = True  # signal: missing keys mean 0
     log.info(
         "reserve_slots_for_new_leads_bulk: pre-seeded cache with %d date entries",
@@ -1056,10 +1140,12 @@ async def reserve_slots_for_new_leads_bulk(
     if match_provider:
         lead_ids_list = [cl.lead_id for cl in campaign_leads]
         if lead_ids_list:
-            prov_result = await session.execute(
-                select(Lead.id, Lead.provider).where(Lead.id.in_(lead_ids_list))
-            )
-            lead_providers = {row.id: row.provider for row in prov_result.all()}
+            for _chunk in _chunked(lead_ids_list, IN_CLAUSE_CHUNK_SIZE):
+                prov_result = await session.execute(
+                    select(Lead.id, Lead.provider).where(Lead.id.in_(_chunk))
+                )
+                for row in prov_result.all():
+                    lead_providers[row.id] = row.provider
 
     base_start = start_date or time_provider.today()
     is_asap = getattr(campaign, 'custom_sequence_mode', 'wait_for_all') == "asap"
@@ -1068,17 +1154,27 @@ async def reserve_slots_for_new_leads_bulk(
         asap_sequences_by_lead = await _get_asap_ready_sequences_for_leads(
             session, campaign_id, campaign_leads, sequences
         )
+
+    # Batch inbox-persistence lookup (kills the per-lead N+1 in the placement loop).
+    preferred_inbox_by_cl = await _batch_preferred_inboxes(session, campaign_leads, [i[0] for i in inboxes])
+
     for cl in campaign_leads:
         effective_inboxes = _filter_inboxes_for_lead_provider(
             inboxes, lead_providers.get(cl.lead_id), match_provider
         )
         lead_sequences = asap_sequences_by_lead.get(cl.id, sequences) if is_asap else sequences
+        preferred = preferred_inbox_by_cl.get(cl.id)
+        if preferred is not None and effective_inboxes is not inboxes:
+            if preferred not in {i[0] for i in effective_inboxes}:
+                preferred = None
         await reserve_slots_for_lead(
             session, cl.id, campaign, effective_inboxes, lead_sequences,
             lead_id=cl.lead_id,
             start_date=base_start,
             last_sent_sequence_index=-1,  # brand-new leads: schedule everything
+            forced_inbox_id=preferred,
             cache=slot_cache,
+            skip_inbox_persistence_lookup=True,
         )
 
     # ── Step 5: single flush ──────────────────────────────────────────────────
@@ -1091,6 +1187,124 @@ async def reserve_slots_for_new_leads_bulk(
 
 
 
+def _minute_bucket_expr(session: AsyncSession, column):
+    """Truncate a timestamp to the minute in SQL (dialect-portable)."""
+    dialect = ""
+    try:
+        if session.bind is not None:
+            dialect = session.bind.dialect.name
+    except Exception:
+        dialect = ""
+    if dialect == "postgresql":
+        return func.date_trunc("minute", column)
+    if dialect == "sqlite":
+        return func.strftime("%Y-%m-%d %H:%M:00", column)
+    return column
+
+
+def _coerce_minute_bucket(raw) -> Optional[datetime]:
+    """Normalise a SQL minute bucket back to a naive datetime."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(second=0, microsecond=0, tzinfo=None)
+    try:
+        return datetime.strptime(str(raw), "%Y-%m-%d %H:%M:%S").replace(second=0, microsecond=0)
+    except ValueError:
+        try:
+            return datetime.strptime(str(raw), "%Y-%m-%d %H:%M").replace(second=0, microsecond=0)
+        except ValueError:
+            return None
+
+
+async def _preseed_slot_cache(
+    session: AsyncSession,
+    inbox_ids: List[int],
+    campaign: Campaign,
+    horizon_end: Optional[date] = None,
+) -> dict:
+    """Inbox capacity cache from future slots plus today's already-sent email.
+
+    Bounded: only the inboxes in *inbox_ids* are read, only
+    ``[today, today + horizon]`` (``horizon_end`` when given), and rows are
+    aggregated per day/minute in SQL.  Memory stays proportional to the send
+    grid, not to pending-slot count; a one-lead edit never reads the whole
+    table.
+    """
+    slot_cache: dict = {}
+    if not inbox_ids:
+        slot_cache[("_preseeded",)] = True
+        return slot_cache
+
+    mode = await _scheduler_mode(session)
+    _today_local = _campaign_now(campaign).date()
+    window_start_utc = datetime.combine(time_provider.today(), time(0, 0))
+    end_date = horizon_end or _preseed_window_end(mode, campaign, time_provider.today())
+    window_end_utc = datetime.combine(end_date + timedelta(days=1), time(0, 0))
+
+    _preseed_tz = _get_tz(getattr(campaign, "timezone", None))
+    bucket = _minute_bucket_expr(session, QueueSlot.scheduled_date).label("bucket")
+
+    # Aggregate counts per inbox + minute in SQL; track per-bucket max for chaining.
+    for chunk in _chunked(inbox_ids, IN_CLAUSE_CHUNK_SIZE):
+        preseed_result = await session.execute(
+            select(
+                QueueSlot.inbox_id,
+                bucket,
+                func.count(QueueSlot.id).label("slot_count"),
+                func.max(QueueSlot.scheduled_date).label("max_dt"),
+            )
+            .where(
+                QueueSlot.inbox_id.in_(chunk),
+                QueueSlot.scheduled_date >= window_start_utc,
+                QueueSlot.scheduled_date < window_end_utc,
+            )
+            .group_by(QueueSlot.inbox_id, bucket)
+        )
+        for row in preseed_result.all():
+            bucket_dt = _coerce_minute_bucket(row.bucket)
+            if bucket_dt is None:
+                continue
+            if _preseed_tz and ZoneInfo:
+                dt_local = bucket_dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(_preseed_tz).replace(tzinfo=None)
+            else:
+                dt_local = bucket_dt
+            count_key = (row.inbox_id, dt_local.date())
+            slot_cache[count_key] = slot_cache.get(count_key, 0) + row.slot_count
+            time_key = ("times", row.inbox_id, dt_local.date())
+            if time_key not in slot_cache:
+                slot_cache[time_key] = set()
+            slot_cache[time_key].add(dt_local.hour * 60 + dt_local.minute)
+            max_dt_raw = row.max_dt
+            if isinstance(max_dt_raw, datetime):
+                max_dt = max_dt_raw.replace(tzinfo=None)
+            else:
+                max_dt = bucket_dt
+            if _preseed_tz and ZoneInfo and isinstance(max_dt, datetime):
+                max_dt_local = max_dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(_preseed_tz).replace(tzinfo=None)
+            else:
+                max_dt_local = max_dt
+            last_dt_key = ("last_dt", row.inbox_id, dt_local.date())
+            if last_dt_key not in slot_cache or max_dt_local > slot_cache[last_dt_key]:
+                slot_cache[last_dt_key] = max_dt_local
+
+    for chunk in _chunked(inbox_ids, IN_CLAUSE_CHUNK_SIZE):
+        today_sent_result = await session.execute(
+            select(EmailLog.inbox_id, func.count(EmailLog.id).label("sent_count"))
+            .where(
+                EmailLog.inbox_id.in_(chunk),
+                EmailLog.sent_at >= datetime.combine(_today_local, time(0, 0)),
+            )
+            .group_by(EmailLog.inbox_id)
+        )
+        for row in today_sent_result.all():
+            count_key = (row.inbox_id, _today_local)
+            slot_cache[count_key] = slot_cache.get(count_key, 0) + row.sent_count
+
+    slot_cache[("_preseeded",)] = True
+    return slot_cache
+
+
 async def _recalculate_queue_for_campaign_leads(
     session: AsyncSession,
     campaign: Campaign,
@@ -1099,9 +1313,33 @@ async def _recalculate_queue_for_campaign_leads(
     campaign_leads: List[CampaignLead],
     *,
     log_prefix: str,
+    slot_cache: Optional[dict] = None,
+    horizon_end: Optional[date] = None,
 ) -> None:
     """Recalculate queue for a specific set of campaign leads in one campaign."""
     campaign_id = campaign.id
+    mode = await _scheduler_mode(session)
+
+    # Re-check eligibility at scheduling time: ineligible enrollments get
+    # their slots cleared and nothing reserved.
+    if campaign_leads:
+        _ids = [cl.id for cl in campaign_leads]
+        _elig = campaign_lead_schedule_eligibility_clause()
+        eligible_ids: set = set()
+        for _chunk in _chunked(_ids, IN_CLAUSE_CHUNK_SIZE):
+            _res = await session.execute(
+                select(CampaignLead.id)
+                .join(Lead, CampaignLead.lead_id == Lead.id)
+                .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+                .where(CampaignLead.id.in_(_chunk), _elig)
+            )
+            eligible_ids.update(_res.scalars().all())
+        ineligible_ids = [cid for cid in _ids if cid not in eligible_ids]
+        if ineligible_ids:
+            for _chunk in _chunked(ineligible_ids, IN_CLAUSE_CHUNK_SIZE):
+                await session.execute(delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(_chunk)))
+            await session.flush()
+        campaign_leads = [cl for cl in campaign_leads if cl.id in eligible_ids]
 
     # If the campaign is paused we should simply clear any existing slots for the
     # provided leads and skip reservation completely.  The send job ignores paused
@@ -1111,9 +1349,10 @@ async def _recalculate_queue_for_campaign_leads(
     if getattr(campaign, "paused", False):
         cl_ids = [cl.id for cl in campaign_leads]
         if cl_ids:
-            await session.execute(
-                delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(cl_ids))
-            )
+            for _chunk in _chunked(cl_ids, IN_CLAUSE_CHUNK_SIZE):
+                await session.execute(
+                    delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(_chunk))
+                )
             await session.flush()
             log.info("%s: campaign %s paused; cleared slots for %d leads",
                      log_prefix, campaign_id, len(cl_ids))
@@ -1136,57 +1375,65 @@ async def _recalculate_queue_for_campaign_leads(
     lead_ids = [cl.lead_id for cl in campaign_leads]
 
     # Query 1: Get max sequence_index and corresponding sent_at per lead
-    email_log_query = await session.execute(
-        select(
-            EmailLog.lead_id,
-            func.max(EmailLog.sequence_index).label('max_seq'),
-            func.max(EmailLog.sent_at).label('last_sent_at')
-        )
-        .where(
-            EmailLog.lead_id.in_(lead_ids),
-            EmailLog.campaign_id == campaign_id,
-        )
-        .group_by(EmailLog.lead_id)
-    )
-    # Build lookup dicts
     last_sent_by_lead = {}  # lead_id -> max_sequence_index
     last_sent_date_by_lead = {}  # lead_id -> sent_at.date()
-    for row in email_log_query.all():
-        last_sent_by_lead[row.lead_id] = row.max_seq if row.max_seq is not None else -1
-        if row.last_sent_at:
-            last_sent_date_by_lead[row.lead_id] = row.last_sent_at.date()
+    for _chunk in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+        email_log_query = await session.execute(
+            select(
+                EmailLog.lead_id,
+                func.max(EmailLog.sequence_index).label('max_seq'),
+                func.max(EmailLog.sent_at).label('last_sent_at')
+            )
+            .where(
+                EmailLog.lead_id.in_(_chunk),
+                EmailLog.campaign_id == campaign_id,
+            )
+            .group_by(EmailLog.lead_id)
+        )
+        for row in email_log_query.all():
+            last_sent_by_lead[row.lead_id] = row.max_seq if row.max_seq is not None else -1
+            if row.last_sent_at:
+                last_sent_date_by_lead[row.lead_id] = row.last_sent_at.date()
 
     # Query 2: Get preferred inbox from EmailLog (most recent sent email per lead)
-    preferred_inbox_query = await session.execute(
-        select(EmailLog.lead_id, EmailLog.inbox_id)
-        .where(
-            EmailLog.lead_id.in_(lead_ids),
-            EmailLog.campaign_id == campaign_id,
-            EmailLog.inbox_id.isnot(None),
+    preferred_inbox_from_log = {}  # lead_id -> inbox_id
+    for _chunk in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+        preferred_inbox_query = await session.execute(
+            select(EmailLog.lead_id, EmailLog.inbox_id)
+            .where(
+                EmailLog.lead_id.in_(_chunk),
+                EmailLog.campaign_id == campaign_id,
+                EmailLog.inbox_id.isnot(None),
+            )
+            .distinct(EmailLog.lead_id)
+            .order_by(EmailLog.lead_id, EmailLog.sent_at.desc())
         )
-        .distinct(EmailLog.lead_id)
-        .order_by(EmailLog.lead_id, EmailLog.sent_at.desc())
-    )
-    preferred_inbox_from_log = {row.lead_id: row.inbox_id for row in preferred_inbox_query.all()}
+        for row in preferred_inbox_query.all():
+            preferred_inbox_from_log[row.lead_id] = row.inbox_id
 
     # Query 3: Get preferred inbox from QueueSlot (for leads without sent emails)
     cl_ids = [cl.id for cl in campaign_leads]
-    preferred_inbox_from_slot_query = await session.execute(
-        select(QueueSlot.campaign_lead_id, QueueSlot.inbox_id)
-        .where(QueueSlot.campaign_lead_id.in_(cl_ids))
-        .distinct(QueueSlot.campaign_lead_id)
-        .order_by(QueueSlot.campaign_lead_id, QueueSlot.sequence_index.asc())
-    )
-    preferred_inbox_from_slot = {row.campaign_lead_id: row.inbox_id for row in preferred_inbox_from_slot_query.all()}
+    preferred_inbox_from_slot = {}  # cl.id -> inbox_id
+    for _chunk in _chunked(cl_ids, IN_CLAUSE_CHUNK_SIZE):
+        preferred_inbox_from_slot_query = await session.execute(
+            select(QueueSlot.campaign_lead_id, QueueSlot.inbox_id)
+            .where(QueueSlot.campaign_lead_id.in_(_chunk))
+            .distinct(QueueSlot.campaign_lead_id)
+            .order_by(QueueSlot.campaign_lead_id, QueueSlot.sequence_index.asc())
+        )
+        for row in preferred_inbox_from_slot_query.all():
+            preferred_inbox_from_slot[row.campaign_lead_id] = row.inbox_id
 
     # Query 4: Lead providers (for provider-matched sending)
     match_provider = getattr(campaign, "match_lead_provider", False)
     lead_providers: dict[int, Optional[str]] = {}
     if match_provider and lead_ids:
-        prov_result = await session.execute(
-            select(Lead.id, Lead.provider).where(Lead.id.in_(lead_ids))
-        )
-        lead_providers = {row.id: row.provider for row in prov_result.all()}
+        for _chunk in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+            prov_result = await session.execute(
+                select(Lead.id, Lead.provider).where(Lead.id.in_(_chunk))
+            )
+            for row in prov_result.all():
+                lead_providers[row.id] = row.provider
 
     # ============================================================================
     # END BULK QUERIES
@@ -1216,10 +1463,11 @@ async def _recalculate_queue_for_campaign_leads(
     # New leads: delete ALL their queue slots in one query
     new_lead_cl_ids = [cl.id for cl in new_leads]
     if new_lead_cl_ids:
-        del_result = await session.execute(
-            delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(new_lead_cl_ids))
-        )
-        total_deleted += del_result.rowcount
+        for _chunk in _chunked(new_lead_cl_ids, IN_CLAUSE_CHUNK_SIZE):
+            del_result = await session.execute(
+                delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(_chunk))
+            )
+            total_deleted += del_result.rowcount
 
     # Partially-sent leads: group by last_sent value for batch deletes
     by_last_sent: dict = {}
@@ -1228,78 +1476,30 @@ async def _recalculate_queue_for_campaign_leads(
         by_last_sent.setdefault(ls, []).append(cl.id)
 
     for last_sent_val, cl_ids_batch in by_last_sent.items():
-        del_result = await session.execute(
-            delete(QueueSlot).where(
-                QueueSlot.campaign_lead_id.in_(cl_ids_batch),
-                QueueSlot.sequence_index > last_sent_val,
+        for _chunk in _chunked(cl_ids_batch, IN_CLAUSE_CHUNK_SIZE):
+            del_result = await session.execute(
+                delete(QueueSlot).where(
+                    QueueSlot.campaign_lead_id.in_(_chunk),
+                    QueueSlot.sequence_index > last_sent_val,
+                )
             )
-        )
-        total_deleted += del_result.rowcount
+            total_deleted += del_result.rowcount
 
     await session.flush()  # Single flush for all deletes
     log.info("%s: bulk-deleted %d old slots across %d leads", log_prefix, total_deleted, len(ordered_leads))
 
     # ========================================================================
-    # PHASE 2: PRE-SEED CACHES (count + time from one query, zero DB hits during reservation)
+    # PHASE 2: PRE-SEED CACHES (count + time, shared across chunks when given)
     # ========================================================================
-    slot_cache: dict = {}
-
-    if inbox_ids:
-        preseed_result = await session.execute(
-            select(QueueSlot.inbox_id, QueueSlot.scheduled_date)
-            .where(
-                QueueSlot.inbox_id.in_(inbox_ids),
-                QueueSlot.scheduled_date >= datetime.combine(time_provider.today(), time(0, 0)),
-            )
+    if slot_cache is None:
+        slot_cache = await _preseed_slot_cache(
+            session, inbox_ids, campaign, horizon_end=_preseed_window_end(mode, campaign)
         )
-        # Pre-seed with campaign-local dates/times so the time cache is
-        # consistent with the local-minute values written by reserve_slots_for_lead.
-        _preseed_tz = _get_tz(getattr(campaign, "timezone", None))
-        for row in preseed_result.all():
-            dt = row.scheduled_date
-            if _preseed_tz and ZoneInfo:
-                dt_local = dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(_preseed_tz).replace(tzinfo=None)
-            else:
-                dt_local = dt
-            day_local = dt_local.date() if isinstance(dt_local, datetime) else dt_local
-            # Count cache (keyed by campaign-local date)
-            count_key = (row.inbox_id, day_local)
-            slot_cache[count_key] = slot_cache.get(count_key, 0) + 1
-            # Time cache (campaign-local minutes)
-            time_key = ("times", row.inbox_id, day_local)
-            if time_key not in slot_cache:
-                slot_cache[time_key] = set()
-            slot_cache[time_key].add(dt_local.hour * 60 + dt_local.minute)
-            # Track the latest actual datetime per inbox/day so new slots chain
-            # off the real previous send time (including sub-minute jitter seconds)
-            # rather than a minute-floored grid estimate.
-            last_dt_key = ("last_dt", row.inbox_id, day_local)
-            if last_dt_key not in slot_cache or dt_local > slot_cache[last_dt_key]:
-                slot_cache[last_dt_key] = dt_local
-
-        # Also count today's emails already sent (their QueueSlots were deleted after sending).
-        # Without this, the capacity check sees only remaining unsent slots and allows
-        # far too many new slots to be added today.
-        # Use campaign-tz "today" so the count aligns with the date used when scheduling.
-        _today = _campaign_now(campaign).date()
-        today_sent_result = await session.execute(
-            select(EmailLog.inbox_id, func.count(EmailLog.id).label("sent_count"))
-            .where(
-                EmailLog.inbox_id.in_(inbox_ids),
-                EmailLog.sent_at >= datetime.combine(_today, time(0, 0)),
-            )
-            .group_by(EmailLog.inbox_id)
+        log.info(
+            "%s: pre-seeded cache with %d date entries",
+            log_prefix,
+            sum(1 for k in slot_cache if isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], int)),
         )
-        for row in today_sent_result.all():
-            count_key = (row.inbox_id, _today)
-            slot_cache[count_key] = slot_cache.get(count_key, 0) + row.sent_count
-
-    slot_cache[("_preseeded",)] = True  # Signal that cache is complete
-    log.info(
-        "%s: pre-seeded cache with %d date entries",
-        log_prefix,
-        sum(1 for k in slot_cache if isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], int)),
-    )
 
     # ========================================================================
     # PHASE 3: RESERVE new slots for all leads (cache-only, zero DB queries)
@@ -1354,6 +1554,8 @@ async def _recalculate_queue_for_campaign_leads(
             last_sent_sequence_index=last_sent,
             forced_inbox_id=preferred_inbox,
             cache=slot_cache,
+            horizon_end=horizon_end,
+            skip_inbox_persistence_lookup=True,  # preferred inbox batch-loaded above
         )
 
     await session.flush()  # Single flush for all new slots
@@ -1363,6 +1565,7 @@ async def _recalculate_queue_for_campaign_leads(
 async def recalculate_queue_after_sequence_change_for_leads(
     session: AsyncSession,
     campaign_lead_ids: List[int],
+    horizon_end: Optional[date] = None,
 ) -> None:
     """
     Recalculate queue for an explicit list of campaign leads.
@@ -1379,10 +1582,13 @@ async def recalculate_queue_after_sequence_change_for_leads(
     # Dedupe while preserving caller order
     unique_ids = list(dict.fromkeys(campaign_lead_ids))
 
-    cl_result = await session.execute(
-        select(CampaignLead).where(CampaignLead.id.in_(unique_ids))
-    )
-    cl_by_id = {cl.id: cl for cl in cl_result.scalars().all()}
+    cl_by_id = {}  # cl.id -> CampaignLead
+    for _chunk in _chunked(unique_ids, IN_CLAUSE_CHUNK_SIZE):
+        cl_result = await session.execute(
+            select(CampaignLead).where(CampaignLead.id.in_(_chunk))
+        )
+        for cl in cl_result.scalars().all():
+            cl_by_id[cl.id] = cl
 
     ordered_campaign_leads = [
         cl_by_id[cl_id]
@@ -1424,6 +1630,7 @@ async def recalculate_queue_after_sequence_change_for_leads(
             sequences=sequences,
             campaign_leads=campaign_leads,
             log_prefix="recalculate_queue_for_leads",
+            horizon_end=horizon_end,
         )
 
 
@@ -1431,6 +1638,7 @@ async def recalculate_queue_round_robin(
     session: AsyncSession,
     campaign_lead_ids: List[int],
     batch_size: Optional[int] = None,
+    horizon_end: Optional[date] = None,
 ) -> None:
     """Round-robin recalculation: distribute inbox capacity evenly across campaigns.
 
@@ -1459,10 +1667,13 @@ async def recalculate_queue_round_robin(
     # Dedupe while preserving order
     unique_ids = list(dict.fromkeys(campaign_lead_ids))
 
-    cl_result = await session.execute(
-        select(CampaignLead).where(CampaignLead.id.in_(unique_ids))
-    )
-    cl_by_id = {cl.id: cl for cl in cl_result.scalars().all()}
+    cl_by_id = {}  # cl.id -> CampaignLead
+    for _chunk in _chunked(unique_ids, IN_CLAUSE_CHUNK_SIZE):
+        cl_result = await session.execute(
+            select(CampaignLead).where(CampaignLead.id.in_(_chunk))
+        )
+        for cl in cl_result.scalars().all():
+            cl_by_id[cl.id] = cl
     ordered_cls = [cl_by_id[cl_id] for cl_id in unique_ids if cl_id in cl_by_id]
 
     if not ordered_cls:
@@ -1536,47 +1747,54 @@ async def recalculate_queue_round_robin(
         available_inbox_ids = [i[0] for i in inboxes]
 
         # Max sequence_index + last sent_at per lead
-        email_log_rows = await session.execute(
-            select(
-                EmailLog.lead_id,
-                func.max(EmailLog.sequence_index).label("max_seq"),
-                func.max(EmailLog.sent_at).label("last_sent_at"),
-            )
-            .where(EmailLog.lead_id.in_(lead_ids_c), EmailLog.campaign_id == cid)
-            .group_by(EmailLog.lead_id)
-        )
         lead_last_sent: dict = {}
         lead_last_date: dict = {}
-        for row in email_log_rows.all():
-            lead_last_sent[row.lead_id] = row.max_seq if row.max_seq is not None else -1
-            if row.last_sent_at:
-                lead_last_date[row.lead_id] = row.last_sent_at.date()
+        for _chunk in _chunked(lead_ids_c, IN_CLAUSE_CHUNK_SIZE):
+            email_log_rows = await session.execute(
+                select(
+                    EmailLog.lead_id,
+                    func.max(EmailLog.sequence_index).label("max_seq"),
+                    func.max(EmailLog.sent_at).label("last_sent_at"),
+                )
+                .where(EmailLog.lead_id.in_(_chunk), EmailLog.campaign_id == cid)
+                .group_by(EmailLog.lead_id)
+            )
+            for row in email_log_rows.all():
+                lead_last_sent[row.lead_id] = row.max_seq if row.max_seq is not None else -1
+                if row.last_sent_at:
+                    lead_last_date[row.lead_id] = row.last_sent_at.date()
         for cl in cls_for_campaign:
             last_sent_by_cl[cl.id] = lead_last_sent.get(cl.lead_id, -1)
             if cl.lead_id in lead_last_date:
                 last_sent_date_by_cl[cl.id] = lead_last_date[cl.lead_id]
 
         # Preferred inbox from EmailLog (most recent sent email per lead)
-        pref_log_rows = await session.execute(
-            select(EmailLog.lead_id, EmailLog.inbox_id)
-            .where(
-                EmailLog.lead_id.in_(lead_ids_c),
-                EmailLog.campaign_id == cid,
-                EmailLog.inbox_id.isnot(None),
+        lead_pref_inbox = {}
+        for _chunk in _chunked(lead_ids_c, IN_CLAUSE_CHUNK_SIZE):
+            pref_log_rows = await session.execute(
+                select(EmailLog.lead_id, EmailLog.inbox_id)
+                .where(
+                    EmailLog.lead_id.in_(_chunk),
+                    EmailLog.campaign_id == cid,
+                    EmailLog.inbox_id.isnot(None),
+                )
+                .distinct(EmailLog.lead_id)
+                .order_by(EmailLog.lead_id, EmailLog.sent_at.desc())
             )
-            .distinct(EmailLog.lead_id)
-            .order_by(EmailLog.lead_id, EmailLog.sent_at.desc())
-        )
-        lead_pref_inbox = {r.lead_id: r.inbox_id for r in pref_log_rows.all()}
+            for r in pref_log_rows.all():
+                lead_pref_inbox[r.lead_id] = r.inbox_id
 
         # Preferred inbox from QueueSlot (fallback for uncontacted leads)
-        pref_slot_rows = await session.execute(
-            select(QueueSlot.campaign_lead_id, QueueSlot.inbox_id)
-            .where(QueueSlot.campaign_lead_id.in_(cl_ids_c))
-            .distinct(QueueSlot.campaign_lead_id)
-            .order_by(QueueSlot.campaign_lead_id, QueueSlot.sequence_index.asc())
-        )
-        cl_pref_inbox = {r.campaign_lead_id: r.inbox_id for r in pref_slot_rows.all()}
+        cl_pref_inbox = {}
+        for _chunk in _chunked(cl_ids_c, IN_CLAUSE_CHUNK_SIZE):
+            pref_slot_rows = await session.execute(
+                select(QueueSlot.campaign_lead_id, QueueSlot.inbox_id)
+                .where(QueueSlot.campaign_lead_id.in_(_chunk))
+                .distinct(QueueSlot.campaign_lead_id)
+                .order_by(QueueSlot.campaign_lead_id, QueueSlot.sequence_index.asc())
+            )
+            for r in pref_slot_rows.all():
+                cl_pref_inbox[r.campaign_lead_id] = r.inbox_id
 
         for cl in cls_for_campaign:
             pref = None
@@ -1594,11 +1812,12 @@ async def recalculate_queue_round_robin(
         # Collect lead providers so phase 4 can apply provider-matched inbox filtering.
         campaign_c_obj, _, _ = campaign_data[cid]
         if getattr(campaign_c_obj, "match_lead_provider", False) and lead_ids_c:
-            prov_rows = await session.execute(
-                select(Lead.id, Lead.provider).where(Lead.id.in_(lead_ids_c))
-            )
-            for r in prov_rows.all():
-                lead_provider_by_lead_id[r.id] = r.provider
+            for _chunk in _chunked(lead_ids_c, IN_CLAUSE_CHUNK_SIZE):
+                prov_rows = await session.execute(
+                    select(Lead.id, Lead.provider).where(Lead.id.in_(_chunk))
+                )
+                for r in prov_rows.all():
+                    lead_provider_by_lead_id[r.id] = r.provider
 
     # ===========================================================================
     # PHASE 2: Bulk delete old queue slots for ALL campaigns
@@ -1613,23 +1832,25 @@ async def recalculate_queue_round_robin(
         partially_sent = [cl for cl in cls_for_campaign if last_sent_by_cl.get(cl.id, -1) >= 0]
 
         if brand_new:
-            del_r = await session.execute(
-                delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_([cl.id for cl in brand_new]))
-            )
-            total_deleted += del_r.rowcount
+            for _chunk in _chunked([cl.id for cl in brand_new], IN_CLAUSE_CHUNK_SIZE):
+                del_r = await session.execute(
+                    delete(QueueSlot).where(QueueSlot.campaign_lead_id.in_(_chunk))
+                )
+                total_deleted += del_r.rowcount
 
         by_last_sent: dict = {}
         for cl in partially_sent:
             ls = last_sent_by_cl[cl.id]
             by_last_sent.setdefault(ls, []).append(cl.id)
         for last_sent_val, cl_ids_batch in by_last_sent.items():
-            del_r = await session.execute(
-                delete(QueueSlot).where(
-                    QueueSlot.campaign_lead_id.in_(cl_ids_batch),
-                    QueueSlot.sequence_index > last_sent_val,
+            for _chunk in _chunked(cl_ids_batch, IN_CLAUSE_CHUNK_SIZE):
+                del_r = await session.execute(
+                    delete(QueueSlot).where(
+                        QueueSlot.campaign_lead_id.in_(_chunk),
+                        QueueSlot.sequence_index > last_sent_val,
+                    )
                 )
-            )
-            total_deleted += del_r.rowcount
+                total_deleted += del_r.rowcount
 
     await session.flush()
     log.info("recalculate_queue_round_robin: bulk-deleted %d old slots", total_deleted)
@@ -1651,12 +1872,16 @@ async def recalculate_queue_round_robin(
             if inbox_id_c not in inbox_to_tz:
                 inbox_to_tz[inbox_id_c] = _tz
 
+    horizon_end_rr = horizon_end
+    _window_end_rr = horizon_end_rr or (time_provider.today() + timedelta(days=LEGACY_QUEUE_HORIZON_DAYS))
     if all_inbox_ids:
+      for _chunk in _chunked(all_inbox_ids, IN_CLAUSE_CHUNK_SIZE):
         preseed_result = await session.execute(
             select(QueueSlot.inbox_id, QueueSlot.scheduled_date)
             .where(
-                QueueSlot.inbox_id.in_(all_inbox_ids),
+                QueueSlot.inbox_id.in_(_chunk),
                 QueueSlot.scheduled_date >= datetime.combine(time_provider.today(), time(0, 0)),
+                QueueSlot.scheduled_date < datetime.combine(_window_end_rr + timedelta(days=1), time(0, 0)),
             )
         )
         for row in preseed_result.all():
@@ -1689,7 +1914,7 @@ async def recalculate_queue_round_robin(
                 EmailLog.sent_at >= datetime.combine(_today, time(0, 0)),
             )
             .group_by(EmailLog.inbox_id)
-        )
+        )  # inbox count bounded by unique inboxes, not enrollments
         for row in today_sent.all():
             count_key = (row.inbox_id, _today)
             shared_cache[count_key] = shared_cache.get(count_key, 0) + row.sent_count
@@ -1758,6 +1983,8 @@ async def recalculate_queue_round_robin(
                     last_sent_sequence_index=last_sent,
                     forced_inbox_id=forced_inbox,
                     cache=shared_cache,  # shared — survives campaign rotation
+                    horizon_end=horizon_end_rr,
+                    skip_inbox_persistence_lookup=True,  # preferred inbox batch-loaded in phase 1
                 )
                 total_reserved += 1
 
@@ -1769,3 +1996,439 @@ async def recalculate_queue_round_robin(
     )
 
 
+# ── Rolling horizon ───────────────────────────────────────────────────────────
+
+
+async def extend_queue_horizon(db: AsyncSession, horizon_days: Optional[int] = None) -> dict:
+    """Top up the bounded rolling horizon for enrollments below it.
+
+    Idempotent: adds only not-yet-materialised steps inside
+    ``[today, today + horizon]``; already-scheduled slots are untouched, and a
+    second call with no window movement is a no-op.  Placement reuses
+    ``reserve_slots_for_lead`` — this is not a separate scheduling engine.
+    Chunked keyset iteration keeps it safe past 32,767 enrollments.  Atomic:
+    single commit at the end.  Legacy mode is a no-op: the classic engine has no
+    horizon to extend.
+    """
+    mode = await _scheduler_mode(db)
+    if _mode_is_legacy(mode):
+        return {"ok": True, "skipped": "legacy", "added": 0}
+    today = time_provider.today()
+    if horizon_days is not None:
+        horizon = max(1, int(horizon_days))
+    else:
+        horizon = queue_horizon_days()
+    window_end = today + timedelta(days=horizon)
+
+    try:
+        return await _extend_queue_horizon_inner(db, mode, today, window_end)
+    except Exception:
+        await db.rollback()
+        raise
+
+
+async def _extend_queue_horizon_inner(
+    db: AsyncSession,
+    mode: str,
+    today: date,
+    window_end: date,
+) -> dict:
+    camp_result = await db.execute(select(Campaign).order_by(Campaign.priority, Campaign.id))
+    campaigns = [c for c in camp_result.scalars().all() if not getattr(c, "paused", False)]
+
+    total_added = 0
+    scanned = 0
+    _elig = campaign_lead_schedule_eligibility_clause()
+
+    for campaign in campaigns:
+        data = await _fetch_campaign_scheduling_data(db, campaign.id)
+        if not data:
+            continue
+        _campaign, inboxes, sequences = data
+        if not inboxes or not sequences:
+            continue
+
+        # shared per-campaign slot cache from current committed + in-txn state
+        slot_cache = await _preseed_slot_cache(
+            db, [i[0] for i in inboxes], campaign, horizon_end=window_end
+        )
+        available_inbox_ids = [i[0] for i in inboxes]
+
+        # batched sent + materialised state per campaign
+        cursor = 0
+        chunk_size = RECALC_CHUNK_SIZE
+        while True:
+            cl_result = await db.execute(
+                select(CampaignLead)
+                .join(Lead, CampaignLead.lead_id == Lead.id)
+                .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+                .where(CampaignLead.campaign_id == campaign.id, _elig)
+                .where(CampaignLead.id > cursor)
+                .order_by(CampaignLead.id)
+                .limit(chunk_size)
+            )
+            chunk = list(cl_result.scalars().all())
+            if not chunk:
+                break
+            scanned += len(chunk)
+            cl_ids = [cl.id for cl in chunk]
+            lead_ids = [cl.lead_id for cl in chunk]
+
+            sent_max_by_lead: dict = {}
+            last_sent_date_by_lead: dict = {}
+            pref_log_by_lead: dict = {}
+            for _c in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+                rows = await db.execute(
+                    select(
+                        EmailLog.lead_id,
+                        func.max(EmailLog.sequence_index).label("max_seq"),
+                        func.max(EmailLog.sent_at).label("last_sent_at"),
+                    )
+                    .where(EmailLog.lead_id.in_(_c), EmailLog.campaign_id == campaign.id)
+                    .group_by(EmailLog.lead_id)
+                )
+                for r in rows.all():
+                    sent_max_by_lead[r.lead_id] = r.max_seq if r.max_seq is not None else -1
+                    if r.last_sent_at:
+                        last_sent_date_by_lead[r.lead_id] = r.last_sent_at.date()
+            for _c in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+                rows = await db.execute(
+                    select(EmailLog.lead_id, EmailLog.inbox_id)
+                    .where(
+                        EmailLog.lead_id.in_(_c),
+                        EmailLog.campaign_id == campaign.id,
+                        EmailLog.inbox_id.isnot(None),
+                    )
+                    .distinct(EmailLog.lead_id)
+                    .order_by(EmailLog.lead_id, EmailLog.sent_at.desc())
+                )
+                for r in rows.all():
+                    pref_log_by_lead[r.lead_id] = r.inbox_id
+
+            mat_by_cl: dict = {}
+            for _c in _chunked(cl_ids, IN_CLAUSE_CHUNK_SIZE):
+                rows = await db.execute(
+                    select(
+                        QueueSlot.campaign_lead_id,
+                        QueueSlot.sequence_index,
+                        QueueSlot.scheduled_date,
+                        QueueSlot.inbox_id,
+                    )
+                    .where(QueueSlot.campaign_lead_id.in_(_c))
+                    .order_by(QueueSlot.sequence_index.desc())
+                )
+                for r in rows.all():
+                    cur = mat_by_cl.get(r.campaign_lead_id)
+                    if cur is None or r.sequence_index > cur["seq"]:
+                        mat_by_cl[r.campaign_lead_id] = {
+                            "seq": r.sequence_index,
+                            "scheduled": r.scheduled_date,
+                            "inbox_id": r.inbox_id,
+                        }
+
+            for cl in chunk:
+                sent_max = sent_max_by_lead.get(cl.lead_id, -1)
+                mat = mat_by_cl.get(cl.id)
+                mat_max = mat["seq"] if mat else -1
+                current_max_seq = max(sent_max, mat_max)
+                if current_max_seq >= len(sequences) - 1:
+                    continue
+
+                # "below horizon": remaining work starts inside the window only
+                if mat is not None and mat["scheduled"] is not None:
+                    sched = mat["scheduled"].date() if isinstance(mat["scheduled"], datetime) else mat["scheduled"]
+                    if sched > window_end:
+                        continue
+
+                if mat_max >= 0 and mat_max >= sent_max and mat is not None and mat["scheduled"] is not None:
+                    prev_date = mat["scheduled"].date() if isinstance(mat["scheduled"], datetime) else mat["scheduled"]
+                elif last_sent_date_by_lead.get(cl.lead_id) is not None:
+                    prev_date = last_sent_date_by_lead[cl.lead_id]
+                else:
+                    prev_date = today
+                preferred = None
+                if cl.lead_id in pref_log_by_lead and pref_log_by_lead[cl.lead_id] in available_inbox_ids:
+                    preferred = pref_log_by_lead[cl.lead_id]
+                elif mat is not None and mat.get("inbox_id") in available_inbox_ids:
+                    preferred = mat["inbox_id"]
+
+                effective_inboxes = _filter_inboxes_for_lead_provider(
+                    inboxes, None, getattr(campaign, "match_lead_provider", False)
+                ) or inboxes
+
+                await reserve_slots_for_lead(
+                    db, cl.id, campaign, effective_inboxes, sequences,
+                    lead_id=cl.lead_id,
+                    start_date=prev_date,
+                    last_sent_sequence_index=current_max_seq,
+                    forced_inbox_id=preferred,
+                    cache=slot_cache,
+                    horizon_end=window_end,
+                    skip_inbox_persistence_lookup=True,
+                )
+                total_added += 1
+
+            cursor = chunk[-1].id
+            await db.flush()
+
+    await db.flush()
+    await db.commit()
+    log.info(
+        "extend_queue_horizon: scanned=%d enrollments topped-up=%d window_end=%s mode=%s",
+        scanned, total_added, window_end, mode,
+    )
+    return {
+        "ok": True,
+        "scanned": scanned,
+        "topped_up": total_added,
+        "window_end": window_end.isoformat(),
+        "mode": mode,
+    }
+
+
+# ── Scoped, keyset-chunked campaign recalculation ─────────────────────────────
+
+RECALC_CHUNK_SIZE = 500
+RECALC_VARIANT_CHUNK_SIZE = 500
+
+
+async def _delete_campaign_queue_slots(
+    session: AsyncSession,
+    campaign_id: int,
+    batch_size: int,
+) -> int:
+    """Delete every queue slot for *campaign_id* in bounded id batches."""
+    total = 0
+    cursor = 0
+    while True:
+        result = await session.execute(
+            select(QueueSlot.id)
+            .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
+            .where(
+                CampaignLead.campaign_id == campaign_id,
+                QueueSlot.id > cursor,
+            )
+            .order_by(QueueSlot.id)
+            .limit(batch_size)
+        )
+        ids = list(result.scalars().all())
+        if not ids:
+            break
+        await session.execute(delete(QueueSlot).where(QueueSlot.id.in_(ids)))
+        total += len(ids)
+        cursor = ids[-1]
+        await session.flush()
+    return total
+
+
+async def _eligible_campaign_leads_chunk(
+    session: AsyncSession,
+    campaign_id: int,
+    cursor: int,
+    batch_size: int,
+    *,
+    partial: bool,
+) -> List[CampaignLead]:
+    """One keyset page of schedulable enrollments, partials-first across two passes.
+
+    ``partial=True`` selects leads with at least one sent email in this campaign
+    (so their follow-ups are reserved before new leads fill capacity); the second
+    pass selects the remaining new leads.  Ordering is deterministic on
+    ``CampaignLead.id`` so retries visit the same rows in the same order.
+    """
+    _elig = campaign_lead_schedule_eligibility_clause()
+    has_sent = exists(
+        select(EmailLog.id).where(
+            EmailLog.campaign_id == campaign_id,
+            EmailLog.lead_id == CampaignLead.lead_id,
+        )
+    )
+    stmt = (
+        select(CampaignLead)
+        .join(Lead, CampaignLead.lead_id == Lead.id)
+        .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+        .where(CampaignLead.campaign_id == campaign_id, _elig)
+        .where(has_sent if partial else ~has_sent)
+        .where(CampaignLead.id > cursor)
+        .order_by(CampaignLead.id)
+        .limit(batch_size)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def assign_variants_to_slots(
+    session: AsyncSession,
+    campaign_id: Optional[int] = None,
+    chunk_size: int = RECALC_VARIANT_CHUNK_SIZE,
+) -> int:
+    """Pre-assign A/B variants to queue slots, scoped to one campaign when given.
+
+    For each slot whose sequence has enabled variants, pick one at random
+    (including the default, so default + N variants are N+1 equally likely
+    options) and store its id.  Slots whose sequence has no enabled variants are
+    cleared back to ``variant_id = NULL``.
+
+    Slots are visited in keyset order on ``QueueSlot.id`` in bounded chunks so
+    a full-queue rebuild never materialises every slot at once.
+    """
+    SeqAlias = aliased(Sequence)
+    total_updates = 0
+    cursor = 0
+    while True:
+        stmt = (
+            select(QueueSlot, SeqAlias)
+            .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
+            .join(Campaign, CampaignLead.campaign_id == Campaign.id)
+            .join(
+                SeqAlias,
+                (SeqAlias.campaign_id == Campaign.id)
+                & (SeqAlias.position == QueueSlot.sequence_index),
+            )
+            .options(selectinload(SeqAlias.variants))
+            .where(QueueSlot.id > cursor)
+            .order_by(QueueSlot.id)
+            .limit(chunk_size)
+        )
+        if campaign_id is not None:
+            stmt = stmt.where(CampaignLead.campaign_id == campaign_id)
+
+        rows = (await session.execute(stmt)).all()
+        if not rows:
+            break
+
+        updates = 0
+        for slot, seq in rows:
+            enabled_variants = [v for v in getattr(seq, "variants", []) if v.enabled]
+            if not enabled_variants:
+                if slot.variant_id is not None:
+                    slot.variant_id = None
+                    updates += 1
+                continue
+            chosen = random.choice([None] + enabled_variants)
+            if chosen is None:
+                if slot.variant_id is not None:
+                    slot.variant_id = None
+                    updates += 1
+            elif slot.variant_id != chosen.id:
+                slot.variant_id = chosen.id
+                updates += 1
+        total_updates += updates
+        cursor = rows[-1][0].id
+        if updates:
+            await session.flush()
+    return total_updates
+
+
+async def recalculate_campaign(
+    session: AsyncSession,
+    campaign_id: int,
+    batch_size: int = RECALC_CHUNK_SIZE,
+) -> dict:
+    """Recalculate one campaign's queue, keyset-chunked with a shared slot cache.
+
+    In legacy mode this delegates to ``app.queue_classic`` so no caller can run
+    v2 placement there.  Otherwise it mirrors the global ``clear-then-reserve``
+    ordering scoped to a single campaign: delete this campaign's pending slots,
+    pre-seed the slot cache from the remaining (other campaigns') load, then
+    reserve eligible enrollments in two passes (partially-sent first, then new)
+    while reusing one bounded cache.
+    A missing campaign is a no-op so a stale job cannot corrupt data after a
+    campaign is deleted.  Retries re-run idempotently because the routine clears
+    then re-reserves from the same deterministic ordering.
+
+    Atomic: nothing is committed before the rebuilt queue is ready; a failure
+    rolls back so the campaign's previous slots stay intact and the job can be
+    retried.
+    """
+    from app.queue_mode import MODE_LEGACY, get_mode
+
+    if await get_mode(session) == MODE_LEGACY:
+        from app.queue_classic import recalculate_campaign_classic
+
+        return await recalculate_campaign_classic(session, campaign_id)
+
+    try:
+        return await _recalculate_campaign_inner(session, campaign_id, batch_size)
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def _recalculate_campaign_inner(
+    session: AsyncSession,
+    campaign_id: int,
+    batch_size: int,
+) -> dict:
+    data = await _fetch_campaign_scheduling_data(session, campaign_id)
+    if not data:
+        log.info("recalculate_campaign: campaign %s not found; ignoring", campaign_id)
+        return {"ok": True, "campaign_id": campaign_id, "slots": 0, "deleted": 0}
+
+    campaign, inboxes, sequences = data
+    inbox_ids = [i[0] for i in inboxes]
+
+    if getattr(campaign, "paused", False) or not inboxes or not sequences:
+        deleted = await _delete_campaign_queue_slots(session, campaign_id, batch_size)
+        await session.flush()
+        await session.commit()
+        log.info(
+            "recalculate_campaign: campaign=%s paused/empty; cleared %d slots",
+            campaign_id, deleted,
+        )
+        return {"ok": True, "campaign_id": campaign_id, "slots": 0, "deleted": deleted}
+
+    deleted = await _delete_campaign_queue_slots(session, campaign_id, batch_size)
+    await session.flush()
+    log.info("recalculate_campaign: campaign=%s cleared %d slots", campaign_id, deleted)
+
+    mode = await _scheduler_mode(session)
+    slot_cache = await _preseed_slot_cache(
+        session, inbox_ids, campaign, horizon_end=_preseed_window_end(mode, campaign)
+    )
+
+    leads_processed = 0
+    for partial in (True, False):
+        cursor = 0
+        while True:
+            chunk = await _eligible_campaign_leads_chunk(
+                session, campaign_id, cursor, batch_size, partial=partial
+            )
+            if not chunk:
+                break
+            await _recalculate_queue_for_campaign_leads(
+                session,
+                campaign=campaign,
+                inboxes=inboxes,
+                sequences=sequences,
+                campaign_leads=chunk,
+                log_prefix="recalculate_campaign",
+                slot_cache=slot_cache,
+                horizon_end=_horizon_end_for_mode(mode, campaign),
+            )
+            leads_processed += len(chunk)
+            cursor = chunk[-1].id
+            await session.flush()
+
+    await assign_variants_to_slots(session, campaign_id=campaign_id)
+    await session.flush()
+    await session.commit()
+
+    slot_count = await session.scalar(
+        select(func.count(QueueSlot.id)).where(
+            QueueSlot.campaign_lead_id.in_(
+                select(CampaignLead.id).where(CampaignLead.campaign_id == campaign_id)
+            )
+        )
+    )
+    log.info(
+        "recalculate_campaign: campaign=%s done — %d leads, %d slots",
+        campaign_id, leads_processed, slot_count or 0,
+    )
+    return {
+        "ok": True,
+        "campaign_id": campaign_id,
+        "slots": slot_count or 0,
+        "deleted": deleted,
+        "leads_processed": leads_processed,
+    }

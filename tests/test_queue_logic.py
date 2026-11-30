@@ -603,6 +603,39 @@ class TestReserveSlotsForLead:
         result = await session.execute(select(func.count(QueueSlot.id)))
         assert result.scalar() == 0
 
+    async def test_unschedulable_step_skips_remaining_steps(self, session):
+        """A follow-up must not be scheduled when the earlier step found no slot."""
+        sending_days = [0, 1, 2, 3, 4]
+        inbox = await make_inbox(session, max_emails_per_day=1, wait_minutes_between=5)
+        campaign = await make_campaign(session, sending_days=sending_days)
+        seq0 = await make_sequence(session, campaign.id, position=0)
+        seq1 = await make_sequence(
+            session, campaign.id, position=1, wait_days_after_previous=7
+        )
+        lead = await make_lead(session)
+        cl = await make_campaign_lead(session, campaign.id, lead.id)
+
+        start = date(2026, 3, 2)  # Monday
+        cache = {("_preseeded",): True}
+        day = next_business_date(start, sending_days, 0)
+        for _ in range(400):
+            cache[(inbox.id, day)] = 1  # inbox at capacity
+            day = next_business_date(day, sending_days, 1)
+
+        await reserve_slots_for_lead(
+            session, cl.id, campaign,
+            inboxes=[(inbox.id, inbox.max_emails_per_day, inbox.wait_minutes_between)],
+            sequences=[seq0, seq1],
+            lead_id=lead.id,
+            start_date=start,
+            cache=cache,
+        )
+
+        result = await session.execute(
+            select(QueueSlot).where(QueueSlot.campaign_lead_id == cl.id)
+        )
+        assert result.scalars().all() == []
+
 
 class TestRoundRobinAndCapacity:
     """Tests verifying round-robin inbox assignment and capacity overflow."""
@@ -1588,8 +1621,9 @@ class TestCampaignStats:
         await session.flush()
 
         res_list = await list_campaigns(db=session)
-        assert len(res_list) == 1
-        stats = res_list[0].stats
+        assert res_list["total"] == 1
+        assert len(res_list["items"]) == 1
+        stats = res_list["items"][0].stats
         assert stats.total_leads == 2
         assert stats.sequences == 2
         assert stats.emails_sent == 3
@@ -1643,7 +1677,7 @@ class TestCampaignStats:
         await session.flush()
 
         # ensure stats before reply show one scheduled email
-        before = (await list_campaigns(db=session))[0].stats
+        before = (await list_campaigns(db=session))["items"][0].stats
         assert before.emails_sent == 1
         assert before.scheduled == 1
 
@@ -1652,7 +1686,7 @@ class TestCampaignStats:
         await session.execute(delete(QueueSlot).where(QueueSlot.campaign_lead_id == cl_id))
         await session.flush()
 
-        after_list = (await list_campaigns(db=session))[0].stats
+        after_list = (await list_campaigns(db=session))["items"][0].stats
         assert after_list.emails_sent == 1
         assert after_list.scheduled == 0
         # lead should no longer be counted as "active"
@@ -2416,3 +2450,220 @@ class TestRecalculationIdempotent:
         assert first_run == second_run, (
             f"Recalculation is not idempotent:\n  1st: {first_run}\n  2nd: {second_run}"
         )
+
+
+# ── P0 hardening: horizon, scoping, atomicity, batching, mode ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_extend_queue_horizon_topup_and_idempotent(session, monkeypatch):
+    """Bounded horizon in v2 + idempotent extend_queue_horizon(db)."""
+    from app.queue_logic import recalculate_campaign, extend_queue_horizon
+
+    monkeypatch.setenv("QUICKLY_QUEUE_HORIZON_DAYS", "3")
+    inbox = await make_inbox(session, max_emails_per_day=50, wait_minutes_between=5)
+    inbox.max_jitter_seconds = 0
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0, wait_days_after_previous=0)
+    await make_sequence(session, campaign.id, position=1, wait_days_after_previous=7)
+    lead = await make_lead(session)
+    await make_campaign_lead(session, campaign.id, lead.id)
+
+    await recalculate_campaign(session, campaign.id)
+    seqs = sorted(
+        s.sequence_index for s in
+        (await session.execute(select(QueueSlot).join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id).where(CampaignLead.campaign_id == campaign.id))).scalars().all()
+    )
+    assert seqs == [0], seqs  # seq1 at +7d not materialised in a 3-day window
+
+    await extend_queue_horizon(session, horizon_days=14)
+    seqs2 = sorted(
+        s.sequence_index for s in
+        (await session.execute(select(QueueSlot).join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id).where(CampaignLead.campaign_id == campaign.id))).scalars().all()
+    )
+    assert seqs2 == [0, 1], seqs2
+
+    snapshot = sorted(
+        (s.sequence_index, s.scheduled_date) for s in
+        (await session.execute(select(QueueSlot).join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id).where(CampaignLead.campaign_id == campaign.id))).scalars().all()
+    )
+    await extend_queue_horizon(session, horizon_days=14)
+    snapshot2 = sorted(
+        (s.sequence_index, s.scheduled_date) for s in
+        (await session.execute(select(QueueSlot).join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id).where(CampaignLead.campaign_id == campaign.id))).scalars().all()
+    )
+    assert snapshot == snapshot2  # idempotent
+
+
+@pytest.mark.asyncio
+async def test_scoped_recalc_respects_rolling_horizon(session, monkeypatch):
+    """A scoped write bounded by ``queue_horizon_end`` stops at the horizon."""
+    from app.queue_logic import queue_horizon_end
+    from app import time as time_provider
+
+    monkeypatch.setenv("QUICKLY_QUEUE_HORIZON_DAYS", "3")
+    inbox = await make_inbox(session, max_emails_per_day=50, wait_minutes_between=5)
+    inbox.max_jitter_seconds = 0
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0, wait_days_after_previous=0)
+    await make_sequence(session, campaign.id, position=1, wait_days_after_previous=30)
+    lead = await make_lead(session)
+    cl = await make_campaign_lead(session, campaign.id, lead.id)
+
+    horizon = await queue_horizon_end(session, campaign)
+    assert horizon == time_provider.today() + timedelta(days=3), horizon
+
+    async def seqs():
+        return sorted(
+            s.sequence_index for s in
+            (await session.execute(
+                select(QueueSlot).where(QueueSlot.campaign_lead_id == cl.id)
+            )).scalars().all()
+        )
+
+    await recalculate_queue_after_sequence_change_for_leads(
+        session, [cl.id], horizon_end=horizon
+    )
+    assert await seqs() == [0]
+
+    # The unbounded helper still places the whole sequence (rule #3).
+    await recalculate_queue_after_sequence_change_for_leads(session, [cl.id])
+    assert await seqs() == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_legacy_mode_full_horizon(session, monkeypatch):
+    """legacy mode runs full-horizon; v2 bounded. app.queue_mode.get_mode read."""
+    from app.queue_mode import set_mode, MODE_LEGACY, MODE_V2
+    from app.queue_logic import recalculate_campaign
+
+    monkeypatch.setenv("QUICKLY_QUEUE_HORIZON_DAYS", "3")
+    inbox = await make_inbox(session, max_emails_per_day=50, wait_minutes_between=5)
+    inbox.max_jitter_seconds = 0
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0, wait_days_after_previous=0)
+    await make_sequence(session, campaign.id, position=1, wait_days_after_previous=7)
+    lead = await make_lead(session)
+    await make_campaign_lead(session, campaign.id, lead.id)
+
+    await set_mode(session, MODE_LEGACY)
+    await session.flush()
+    await recalculate_campaign(session, campaign.id)
+    seqs = sorted(
+        s.sequence_index for s in
+        (await session.execute(select(QueueSlot).join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id).where(CampaignLead.campaign_id == campaign.id))).scalars().all()
+    )
+    assert seqs == [0, 1], seqs  # legacy full horizon
+
+    await set_mode(session, MODE_V2)
+    await session.flush()
+    await recalculate_campaign(session, campaign.id)
+    seqs2 = sorted(
+        s.sequence_index for s in
+        (await session.execute(select(QueueSlot).join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id).where(CampaignLead.campaign_id == campaign.id))).scalars().all()
+    )
+    assert seqs2 == [0], seqs2  # v2 bounded
+
+
+@pytest.mark.asyncio
+async def test_recalculate_all_campaigns_atomic_rollback(session, monkeypatch):
+    """A failed global rebuild leaves the previous queue intact."""
+    from app.routers.schedule import recalculate_all_campaigns
+    from app.queue_logic import reserve_slots_for_lead as _orig
+    import app.queue_logic as ql
+
+    inbox = await make_inbox(session, max_emails_per_day=50)
+    campaign = await make_campaign(session)
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0)
+    lead = await make_lead(session)
+    await make_campaign_lead(session, campaign.id, lead.id)
+
+    await recalculate_all_campaigns(session)
+    before = await session.scalar(select(func.count(QueueSlot.id)))
+    assert before > 0
+
+    async def boom(*a, **k):
+        raise RuntimeError("injected")
+    monkeypatch.setattr(ql, "reserve_slots_for_lead", boom)
+    monkeypatch.setattr("app.routers.schedule.recalculate_queue_after_sequence_change_for_leads", ql.recalculate_queue_after_sequence_change_for_leads)
+
+    with pytest.raises(RuntimeError):
+        await recalculate_all_campaigns(session)
+    after = await session.scalar(select(func.count(QueueSlot.id)))
+    assert after == before
+
+
+def test_in_clause_chunking():
+    """Chunked lists never exceed the bind-parameter cap."""
+    from app.queue_logic import _chunked, IN_CLAUSE_CHUNK_SIZE
+
+    items = list(range(3 * IN_CLAUSE_CHUNK_SIZE + 7))
+    chunks = list(_chunked(items, IN_CLAUSE_CHUNK_SIZE))
+    assert all(len(c) <= IN_CLAUSE_CHUNK_SIZE for c in chunks)
+    assert sum(len(c) for c in chunks) == len(items)
+    assert IN_CLAUSE_CHUNK_SIZE < 32767
+
+
+@pytest.mark.asyncio
+async def test_preseed_slot_cache_bounded_and_aggregated(session):
+    """_preseed_slot_cache: affected inboxes only, [today, today+horizon], SQL aggregation."""
+    from app.queue_logic import _preseed_slot_cache
+    from app import time as time_provider
+
+    inbox = await make_inbox(session, email="pre@test.com", max_emails_per_day=50, wait_minutes_between=5)
+    other = await make_inbox(session, email="pre-other@test.com", max_emails_per_day=50, wait_minutes_between=5)
+    campaign = await make_campaign(session)
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0)
+    lead = await make_lead(session)
+    cl = await make_campaign_lead(session, campaign.id, lead.id)
+    await session.flush()
+
+    today = time_provider.today()
+    base = datetime.combine(today, time(9, 0))
+    # two slots same inbox/day; one far-future; one on a different inbox
+    await make_queue_slot(session, cl.id, inbox.id, scheduled_date=base, position_in_day=1)
+    # second slot same minute on same inbox — can't duplicate unique (cl,seq); use another lead
+    lead2 = await make_lead(session, email="x@test.com")
+    cl2 = await make_campaign_lead(session, campaign.id, lead2.id)
+    await session.flush()
+    await make_queue_slot(session, cl2.id, inbox.id, scheduled_date=base, position_in_day=2)
+    lead3 = await make_lead(session, email="y@test.com")
+    cl3 = await make_campaign_lead(session, campaign.id, lead3.id)
+    await session.flush()
+    await make_queue_slot(session, cl3.id, inbox.id, scheduled_date=base + timedelta(days=365), position_in_day=1)
+    lead4 = await make_lead(session, email="z@test.com")
+    cl4 = await make_campaign_lead(session, campaign.id, lead4.id)
+    await session.flush()
+    await make_queue_slot(session, cl4.id, other.id, scheduled_date=base, position_in_day=1)
+    await session.flush()
+
+    cache = await _preseed_slot_cache(session, [inbox.id], campaign, horizon_end=today + timedelta(days=3))
+    key = (inbox.id, today)
+    assert cache.get(key, 0) == 2  # two same-day slots aggregated
+    assert cache.get((other.id, today), 0) == 0  # inbox not in affected set
+    # far-future slot outside [today, today+horizon] not read
+    assert not any(k[1] == today + timedelta(days=365) for k in cache if isinstance(k, tuple) and len(k) == 2 and isinstance(k[0], int))
+
+
+@pytest.mark.asyncio
+async def test_batch_preferred_inboxes_no_per_lead_queries(session):
+    """_get_preferred_inbox_for_lead N+1 replaced by one batched lookup."""
+    from app.queue_logic import _batch_preferred_inboxes
+
+    inbox = await make_inbox(session, max_emails_per_day=50)
+    campaign = await make_campaign(session)
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0)
+    cls = []
+    for i in range(5):
+        lead = await make_lead(session, email=f"n{i}@test.com")
+        cl = await make_campaign_lead(session, campaign.id, lead.id)
+        cls.append(cl)
+    await session.flush()
+    result = await _batch_preferred_inboxes(session, cls, [inbox.id])
+    assert result == {}

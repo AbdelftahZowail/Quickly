@@ -3,21 +3,27 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, HTTPException
-from sqlalchemy import select, func, delete
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 from pathlib import Path
 
-from app import database as _app_db
 from app.database import get_db
 from app.campaign_lead_status import campaign_lead_schedule_eligibility_clause
+from app.sql_search import name_search_pattern
 from app.models import (
-    QueueSlot, CampaignLead, Campaign, Sequence, SequenceVariant,
+    QueueSlot, CampaignLead, Campaign, Sequence,
     Lead, Inbox, EmailLog, EmailOpen, EmailClick, CustomEmailOverride,
 )
 from app.sender import render_body, get_lead_data, RenderContext
 from app.email_html import normalize_email_html
-from app.queue_logic import recalculate_queue_after_sequence_change_for_leads, recalculate_queue_round_robin
+from app.queue_logic import (
+    recalculate_queue_after_sequence_change_for_leads,
+    recalculate_queue_round_robin,
+    assign_variants_to_slots,
+    _chunked,
+    IN_CLAUSE_CHUNK_SIZE as _IN_CLAUSE_CHUNK_SIZE,
+)
 from app import time as time_provider
 from app.app_settings import (
     get_scheduling_strategy,
@@ -48,25 +54,41 @@ def _schedule_debug_dump_enabled() -> bool:
     return bool(os.environ.get("QUICKLY_TEST_LOGS_DIR"))
 
 
-async def run_recalculate_all_in_new_session() -> None:
-    """Run a full global recalculate in a fresh session (for background tasks).
+async def enqueue_global_recalculate(background_tasks) -> None:
+    """Queue one durable global recalculation and wake a worker.
 
-    Do not use a module-level asyncio.Lock: pytest-asyncio may use a different
-    event loop per test, which leaves a process-global lock unusable and causes
-    hangs. Production overlap is rare; callers already commit before enqueue.
+    Repeated calls collapse into the active job, the row survives a restart,
+    and workers claim it with ``FOR UPDATE SKIP LOCKED`` so two processes cannot
+    run the rebuild at once.
     """
-    async with _app_db.AsyncSessionLocal() as session:
-        try:
-            await recalculate_all_campaigns(session)
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            log.exception("run_recalculate_all_in_new_session failed")
+    from app.durable_jobs import enqueue_job_in_new_session, kick_durable_worker
+
+    await enqueue_job_in_new_session(
+        "recalculate_global", dedupe_key="recalculate_global"
+    )
+    kick_durable_worker(background_tasks)
 
 
-def enqueue_global_recalculate(background_tasks: BackgroundTasks) -> None:
-    """Queue a global recalculate to run after the response is sent."""
-    background_tasks.add_task(run_recalculate_all_in_new_session)
+async def enqueue_campaign_recalculate(
+    campaign_id: int, background_tasks
+) -> None:
+    """Queue one durable scoped recalculation for a single campaign."""
+    await enqueue_campaigns_recalculate([campaign_id], background_tasks)
+
+
+async def enqueue_campaigns_recalculate(
+    campaign_ids, background_tasks
+) -> None:
+    """Queue one durable scoped recalculation per affected campaign."""
+    from app.durable_jobs import enqueue_job_in_new_session, kick_durable_worker
+
+    for cid in sorted({int(c) for c in campaign_ids}):
+        await enqueue_job_in_new_session(
+            "recalculate_campaign",
+            payload={"campaign_id": cid},
+            dedupe_key=f"recalculate_campaign:{cid}",
+        )
+    kick_durable_worker(background_tasks)
 
 
 async def _record_global_recalc_finished(db: AsyncSession) -> None:
@@ -383,72 +405,23 @@ async def _resolve_sent_content(
 
 
 async def _assign_variants_to_slots(db: AsyncSession) -> None:
-    """Pre-assign A/B variants to all queue slots that have sequences with
-    enabled variants.  Runs after every recalculation.
-
-    For each slot whose sequence has enabled A/B variants, randomly pick one
-    variant and store its id on the slot.  Slots for sequences without
-    variants or with only disabled variants are left with ``variant_id = NULL``
-    (meaning default content will be used at send time).
-    """
-    import random
-
-    # Fetch all queue slots joined with campaign_lead → campaign → sequence
-    # to get the sequence for each slot.
-    SeqAlias = aliased(Sequence)
-    rows = await db.execute(
-        select(QueueSlot, SeqAlias)
-        .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
-        .join(Campaign, CampaignLead.campaign_id == Campaign.id)
-        .join(
-            SeqAlias,
-            (SeqAlias.campaign_id == Campaign.id)
-            & (SeqAlias.position == QueueSlot.sequence_index),
-        )
-        .options(selectinload(SeqAlias.variants))
-    )
-
-    updates = 0
-    for slot, seq in rows.all():
-        enabled_variants = [
-            v for v in getattr(seq, 'variants', []) if v.enabled
-        ]
-        if not enabled_variants:
-            # No variants to assign — leave variant_id as NULL
-            if slot.variant_id is not None:
-                slot.variant_id = None
-                updates += 1
-            continue
-        # options: None = default content, or any enabled variant
-        chosen = random.choice([None] + enabled_variants)
-        if chosen is None:
-            # Default content chosen — set variant_id to None
-            if slot.variant_id is not None:
-                slot.variant_id = None
-                updates += 1
-            continue
-        if slot.variant_id != chosen.id:
-            slot.variant_id = chosen.id
-            updates += 1
-
-    if updates:
-        await db.flush()
-        log.info("_assign_variants_to_slots: updated %d slot(s)", updates)
-    else:
-        log.info("_assign_variants_to_slots: no changes needed")
+    """Pre-assign A/B variants to every queue slot after a global recalculate."""
+    await assign_variants_to_slots(db)
 
 
 
 @router.get("/sent")
 async def global_sent(
     days_back: int = Query(30, ge=0, le=3650),
-    limit: int = Query(1000, ge=1, le=5000),
+    limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     include_body: bool = Query(False),
     include_events: bool = Query(False),
+    campaign_id: int | None = Query(None),
+    q: str | None = Query(None, max_length=200),
     db: AsyncSession = Depends(get_db),
 ):
-    """All sent emails across every campaign with full details."""
+    """One page of sent emails; body and events are opt-in per row."""
     # We need: EmailLog + Lead + Campaign + Sequence (matched by campaign_id & sequence_index)
     SeqAlias = aliased(Sequence)
     InboxAlias = aliased(Inbox)
@@ -468,7 +441,7 @@ async def global_sent(
             & (SeqAlias.position == EmailLog.sequence_index),
         )
         .outerjoin(InboxAlias, EmailLog.inbox_id == InboxAlias.id)
-        .order_by(EmailLog.sent_at.desc())
+        .order_by(EmailLog.sent_at.desc(), EmailLog.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -480,6 +453,19 @@ async def global_sent(
     if days_back > 0:
         since = time_provider.now() - timedelta(days=days_back)
         query = query.where(EmailLog.sent_at >= since)
+    if campaign_id is not None:
+        query = query.where(EmailLog.campaign_id == campaign_id)
+    if q and q.strip():
+        pat = name_search_pattern(q)
+        query = query.where(
+            or_(
+                Lead.email.ilike(pat, escape="\\"),
+                Lead.name.ilike(pat, escape="\\"),
+                EmailLog.subject.ilike(pat, escape="\\"),
+                Campaign.name.ilike(pat, escape="\\"),
+                InboxAlias.email.ilike(pat, escape="\\"),
+            )
+        )
 
     result = await db.execute(query)
     rows = result.all()
@@ -516,12 +502,14 @@ async def global_sent(
 @router.get("/scheduled")
 async def global_scheduled(
     days_ahead: int = Query(30, ge=0, le=3650),
-    limit: int = Query(1000, ge=1, le=5000),
+    limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     include_body: bool = Query(False),
+    campaign_id: int | None = Query(None),
+    q: str | None = Query(None, max_length=200),
     db: AsyncSession = Depends(get_db),
 ):
-    """All upcoming queue slots across every campaign with full details."""
+    """One page of upcoming queue slots; the body is opt-in per row."""
     SeqAlias = aliased(Sequence)
     query = (
         select(QueueSlot, CampaignLead, Campaign, Lead, Inbox, SeqAlias)
@@ -538,7 +526,7 @@ async def global_scheduled(
             CampaignLead.sending_paused == False,  # noqa: E712
             CampaignLead.enrollment_status.in_(["active", "contacted"]),
         )
-        .order_by(QueueSlot.scheduled_date.asc(), QueueSlot.position_in_day)
+        .order_by(QueueSlot.scheduled_date.asc(), QueueSlot.position_in_day, QueueSlot.id)
         .limit(limit)
         .offset(offset)
     )
@@ -548,6 +536,18 @@ async def global_scheduled(
         query = query.where(QueueSlot.scheduled_date >= now, QueueSlot.scheduled_date <= end)
     else:
         query = query.where(QueueSlot.scheduled_date >= now)
+    if campaign_id is not None:
+        query = query.where(Campaign.id == campaign_id)
+    if q and q.strip():
+        pat = name_search_pattern(q)
+        query = query.where(
+            or_(
+                Lead.email.ilike(pat, escape="\\"),
+                Lead.name.ilike(pat, escape="\\"),
+                Campaign.name.ilike(pat, escape="\\"),
+                Inbox.email.ilike(pat, escape="\\"),
+            )
+        )
 
     result = await db.execute(query)
     rows = result.all()
@@ -694,16 +694,6 @@ async def global_stats(db: AsyncSession = Depends(get_db)):
     }
 
 
-async def clear_queue(db: AsyncSession = Depends(get_db)):
-    """Delete all pending (future) queue slots across all campaigns."""
-    log.info("clear_queue: deleting all queue slots")
-    result = await db.execute(delete(QueueSlot))
-    deleted = result.rowcount
-    await db.commit()
-    log.info("clear_queue: deleted %d queue slots", deleted)
-    return {"ok": True, "deleted": deleted}
-
-
 async def order_campaign_leads_prioritizing_partials(
     session: AsyncSession,
     campaign_leads: list[CampaignLead],
@@ -732,36 +722,43 @@ async def order_campaign_leads_prioritizing_partials(
     for cl in campaign_leads:
         campaign_to_leads[cl.campaign_id].append(cl)
 
-    # Build mapping lead_id -> lead_email for the provided campaign_leads
+    # Build mapping lead_id -> lead_email for the provided campaign_leads.
+    # Chunked: Postgres caps bound parameters at 32,767, so never build one
+    # parameter list over all enrollments.
     lead_ids = [cl.lead_id for cl in campaign_leads]
     lead_id_to_email: dict[int, str] = {}
     if lead_ids:
-        lead_rows = await session.execute(select(Lead.id, Lead.email).where(Lead.id.in_(lead_ids)))
-        lead_id_to_email = {r.id: r.email for r in lead_rows.all()}
+        for chunk in _chunked(lead_ids, _IN_CLAUSE_CHUNK_SIZE):
+            lead_rows = await session.execute(select(Lead.id, Lead.email).where(Lead.id.in_(chunk)))
+            for r in lead_rows.all():
+                lead_id_to_email[r.id] = r.email
 
     # Determine which (campaign_id, lead_email) pairs have prior sent emails.
     # Match by campaign_id **and** lead email (not lead id) as requested.
     campaign_ids = list(campaign_to_leads.keys())
     email_log_rows = []
     partial_pairs = set()
-    if campaign_ids and lead_id_to_email:
-        q = await session.execute(
-            select(
-                EmailLog.id,
-                EmailLog.lead_id,
-                Lead.email.label("lead_email"),
-                EmailLog.campaign_id,
-                EmailLog.sequence_index,
-                EmailLog.sent_at,
-            )
-            .join(Lead, EmailLog.lead_id == Lead.id)
-            .where(
-                EmailLog.campaign_id.in_(campaign_ids),
-                Lead.email.in_(lead_id_to_email.values()),
-            )
-            .order_by(EmailLog.sent_at.desc())
-        )
-        email_log_rows = q.all()
+    lead_emails = [e for e in lead_id_to_email.values() if e]
+    if campaign_ids and lead_emails:
+        for campaign_chunk in _chunked(campaign_ids, _IN_CLAUSE_CHUNK_SIZE):
+            for email_chunk in _chunked(lead_emails, _IN_CLAUSE_CHUNK_SIZE):
+                q = await session.execute(
+                    select(
+                        EmailLog.id,
+                        EmailLog.lead_id,
+                        Lead.email.label("lead_email"),
+                        EmailLog.campaign_id,
+                        EmailLog.sequence_index,
+                        EmailLog.sent_at,
+                    )
+                    .join(Lead, EmailLog.lead_id == Lead.id)
+                    .where(
+                        EmailLog.campaign_id.in_(campaign_chunk),
+                        Lead.email.in_(email_chunk),
+                    )
+                    .order_by(EmailLog.sent_at.desc())
+                )
+                email_log_rows.extend(q.all())
         partial_pairs = {(r.campaign_id, r.lead_email) for r in email_log_rows if r.lead_email}
 
     # Partition campaign_leads into partials (same campaign + matching lead email)
@@ -828,10 +825,34 @@ async def order_campaign_leads_prioritizing_partials(
 
 
 async def recalculate_all_campaigns(db: AsyncSession) -> dict:
+    """Global queue rebuild.
+
+    Atomic: everything happens in one transaction; nothing is committed before
+    the rebuilt queue is ready; on any failure the transaction is rolled back
+    so the previous queue stays intact and the job can be retried.  Chunked:
+    no parameter list is ever built over all enrollments.  Mode-aware
+    (``app.queue_mode.get_mode``): ``legacy`` = full-horizon correctness
+    fallback, ``v2`` = bounded rolling horizon (see ``extend_queue_horizon``).
+    """
+    from app.queue_mode import MODE_LEGACY, get_mode
+
+    try:
+        if await get_mode(db) == MODE_LEGACY:
+            from app.queue_classic import rebuild_classic
+
+            return await rebuild_classic(db)
+        return await _recalculate_all_campaigns_inner(db)
+    except Exception:
+        await db.rollback()
+        raise
+
+
+async def _recalculate_all_campaigns_inner(db: AsyncSession) -> dict:
     """Recalculate queue slots for all campaigns while preserving inbox assignments.
 
-    Callers: send job (await inline), HTTP ``sync=true``, smoke tests, or
-    :func:`run_recalculate_all_in_new_session` for deferred runs.
+    Callers: HTTP ``sync=true``, smoke tests and the durable
+    ``recalculate_global`` job handler in v2 mode.  Legacy mode goes to
+    ``app.queue_classic`` instead.
 
     Dispatches to the correct scheduling strategy:
     - **priority** (default): campaigns are processed in ascending ``priority`` order;
@@ -840,15 +861,23 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
       leads are interleaved in batch-size chunks to keep the slot-count cache alive
       across campaign boundaries.
     """
+    from app.queue_mode import get_mode  # app.queue_mode scheduler switch
+
     strategy = await get_scheduling_strategy(db)
-    log.info("recalculate_all_campaigns: starting global recalculation (strategy=%s)", strategy)
+    mode = await get_mode(db)
+    log.info(
+        "recalculate_all_campaigns: starting global recalculation (strategy=%s mode=%s)",
+        strategy, mode,
+    )
 
-    await clear_queue(db)
-
-    # Count existing slots *after* the clear (should be 0, logged for diagnostics)
+    # Snapshot current size for diagnostics *before* clearing.
     slot_count_before = await db.execute(select(func.count(QueueSlot.id)))
     initial_slots = slot_count_before.scalar() or 0
-    log.info("recalculate_all_campaigns: %d slots remain after clear", initial_slots)
+
+    # Clear inside the SAME transaction (no commit): senders keep seeing the
+    # old queue until the rebuilt queue is ready; failure rolls back.
+    await db.execute(delete(QueueSlot))
+    await db.flush()
 
     # Fetch all campaigns — order by priority (ascending) for consistent behaviour
     result = await db.execute(select(Campaign).order_by(Campaign.priority, Campaign.id))
@@ -857,8 +886,9 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
     if not campaigns:
         log.warning("recalculate_all_campaigns: no campaigns found")
         await _record_global_recalc_finished(db)
+        await db.commit()
         return {"ok": True, "campaigns_processed": 0, "total_slots": 0, "initial_slots": initial_slots,
-                "strategy": strategy}
+                "strategy": strategy, "mode": mode}
 
     campaign_ids = [c.id for c in campaigns]
     # only include leads that are still active; inactive leads will be
@@ -869,17 +899,19 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
     # paused check and would otherwise re-create slots for paused campaigns.
     active_campaign_ids = [c.id for c in campaigns if not getattr(c, "paused", False)]
     _sched_eligible = campaign_lead_schedule_eligibility_clause()
-    cl_result = await db.execute(
-        select(CampaignLead)
-        .join(Lead, CampaignLead.lead_id == Lead.id)
-        .join(Campaign, Campaign.id == CampaignLead.campaign_id)
-        .where(
-            CampaignLead.campaign_id.in_(active_campaign_ids),
-            _sched_eligible,
+    _cls_unsorted = []
+    for _chunk in _chunked(active_campaign_ids, _IN_CLAUSE_CHUNK_SIZE):
+        cl_result = await db.execute(
+            select(CampaignLead)
+            .join(Lead, CampaignLead.lead_id == Lead.id)
+            .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+            .where(
+                CampaignLead.campaign_id.in_(_chunk),
+                _sched_eligible,
+            )
+            .order_by(CampaignLead.campaign_id, CampaignLead.id)
         )
-        .order_by(CampaignLead.campaign_id, CampaignLead.id)
-    )
-    _cls_unsorted = cl_result.scalars().all()
+        _cls_unsorted.extend(cl_result.scalars().all())
     # Sort by Campaign.priority order (campaign_ids is already priority-sorted).
     # The DB query orders by raw campaign_id (integer), which ignores user-defined priority.
     _priority_index = {cid: idx for idx, cid in enumerate(campaign_ids)}
@@ -894,8 +926,15 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
         slot_count = await db.execute(select(func.count(QueueSlot.id)))
         total_slots = slot_count.scalar() or 0
         await _record_global_recalc_finished(db)
+        await db.commit()
         return {"ok": True, "campaigns_processed": campaigns_processed, "initial_slots": initial_slots,
-                "total_slots": total_slots, "strategy": strategy}
+                "total_slots": total_slots, "strategy": strategy, "mode": mode}
+
+    # v2 only: legacy mode is dispatched to app.queue_classic by the caller.
+    from app.queue_logic import queue_horizon_days
+    from datetime import timedelta as _timedelta
+
+    horizon_end = time_provider.today() + _timedelta(days=queue_horizon_days())
 
     if strategy == "round_robin":
         # ── Round-robin: reorder leads as interleaved batches, share one cache ──
@@ -907,7 +946,7 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
                 "recalculate_all_campaigns[round_robin]: %d campaign_leads across %d campaigns",
                 len(ordered_cl_ids), len(campaigns),
             )
-            await recalculate_queue_round_robin(db, ordered_cl_ids)
+            await recalculate_queue_round_robin(db, ordered_cl_ids, horizon_end=horizon_end)
         else:
             log.warning("recalculate_all_campaigns[round_robin]: no leads to process")
     else:
@@ -918,7 +957,7 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
                 "recalculate_all_campaigns[priority]: %d campaign_leads across %d campaigns (partials first)",
                 len(ordered_cl_ids), len(campaigns),
             )
-            await recalculate_queue_after_sequence_change_for_leads(db, ordered_cl_ids)
+            await recalculate_queue_after_sequence_change_for_leads(db, ordered_cl_ids, horizon_end=horizon_end)
         else:
             log.warning("recalculate_all_campaigns[priority]: no leads to process")
 
@@ -935,9 +974,11 @@ async def recalculate_all_campaigns(db: AsyncSession) -> dict:
         strategy, campaigns_processed, initial_slots, total_slots,
     )
     await _record_global_recalc_finished(db)
+    await db.commit()  # atomic swap: nothing was committed before the queue was ready
     return {
         "ok": True,
         "strategy": strategy,
+        "mode": mode,
         "campaigns_processed": campaigns_processed,
         "initial_slots": initial_slots,
         "total_slots": total_slots,
@@ -957,7 +998,7 @@ async def recalculate_all_endpoint(
     """Queue a global recalculate by default; use ``sync=true`` to block until done."""
     if sync:
         return await recalculate_all_campaigns(db)
-    enqueue_global_recalculate(background_tasks)
+    await enqueue_global_recalculate(background_tasks)
     return {"ok": True, "accepted": True}
 
 
