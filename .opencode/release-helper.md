@@ -17,7 +17,7 @@ against the actual repo state (`git log`, `git tag --sort=-v:refname | head`,
 > Lives at `.opencode/release-helper.md` on purpose: the **super-vibe** ship
 > skill looks for exactly this path.
 
-- **Last released version:** `v2.8.1` (tag `v2.8.1`)
+- **Last released version:** `v2.8.2` (tag `v2.8.2`)
 - **Version source of truth:** the **git tag** — there is no version file. The
   tag is passed to the image build as `QUICKLY_VERSION` (build arg) and the app
   strips the leading `v` for the wire format; a source/dev build reports
@@ -166,6 +166,25 @@ Release is the source of truth.
 
 ## Releases
 
+- **v2.8.2** (2026-11-30) — lead timeline and campaign table fixes. Lead
+  interactions now match synced Gmail/Office 365 mail by address (From/To, Cc
+  for Gmail) instead of only threads Quickly started, so mail sent or received
+  outside the app appears; a campaign send is skipped when the mailbox copy
+  carries the same Message-Id, and mail from a third party with the lead in
+  To/Cc stays inbound. Events add `channel`, `inbox_id`, `message_id`,
+  `thread_id`. The lead page renders interactions as expandable rows with a
+  per-email Unibox deep link (`/unibox?thread=…&inbox=…`); the generic "Open
+  Unibox" button is gone. Address matching is an unindexed scan, so unpaginated
+  lead lists cap it at 200 leads per response (the single lead endpoint always
+  runs it; a participant index is the planned follow-up). `GMAIL_METADATA_HEADERS`
+  now includes `Cc`. Campaign leads table truncates long custom values (#25).
+  Gates: 137 targeted, full suite 963/34/5, frontend build, boot smoke PASS;
+  independent verifier `VERDICT: SHIP`, then two scoped delta re-checks (direction
+  classifier, channel field, notes wording, duplicate-email batch mapping, Cc
+  header, docs) also SHIP. Dispatch run `46451190242` succeeded; tag-push
+  duplicate `46451143847` cancelled. Image digest
+  `sha256:cd23d1ff13ae1d7dcb420a433e6364f51d25034299b704689a0eec1f0a1df6d1`
+  == `:latest`; hub feed lists 2.8.2 first; #25 closed.
 - **v2.8.1** (2026-11-30) — API compatibility patch for v2.8.0. Every changed
   shape defaults to v2.7.0 again: campaigns list and campaign queue are plain
   arrays unless `page`/`page_size` is sent; `/leads` returns full
