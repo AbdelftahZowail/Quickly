@@ -680,9 +680,9 @@ async def update_campaign(
     await db.flush()
     if needs_global_recalc:
         await db.commit()
-        from app.routers.schedule import enqueue_campaign_recalculate
+        from app.routers.schedule import enqueue_global_recalculate
 
-        await enqueue_campaign_recalculate(campaign_id, background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     inbox_map = await _get_inbox_ids_for_campaigns(db, [campaign_id])
     await db.commit()
     return _campaign_to_response(campaign, inbox_map.get(campaign_id, []))
@@ -800,9 +800,9 @@ async def create_sequence(
     cl_ids = [r[0] for r in cl_res.all()]
     if cl_ids:
         await db.commit()
-        from app.routers.schedule import enqueue_campaign_recalculate
+        from app.routers.schedule import enqueue_global_recalculate
 
-        await enqueue_campaign_recalculate(campaign_id, background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     # Re-query with variants eagerly loaded
     result2 = await db.execute(
         select(Sequence).options(selectinload(Sequence.variants)).where(Sequence.id == seq.id)
@@ -852,9 +852,9 @@ async def update_sequence(
         cl_ids = [r[0] for r in cl_res.all()]
         if cl_ids:
             await db.commit()
-            from app.routers.schedule import enqueue_campaign_recalculate
+            from app.routers.schedule import enqueue_global_recalculate
 
-            await enqueue_campaign_recalculate(campaign_id, background_tasks)
+            await enqueue_global_recalculate(background_tasks)
     await db.flush()
     # Re-query with variants eagerly loaded to avoid lazy-load MissingGreenlet error
     result2 = await db.execute(
@@ -900,9 +900,9 @@ async def delete_sequence(
     cl_ids = [r[0] for r in cl_res.all()]
     if cl_ids:
         await db.commit()
-        from app.routers.schedule import enqueue_campaign_recalculate
+        from app.routers.schedule import enqueue_global_recalculate
 
-        await enqueue_campaign_recalculate(campaign_id, background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     return {"ok": True}
 
 
@@ -1480,9 +1480,9 @@ async def patch_campaign_lead(
     await db.flush()
     # Scoped recalculation: schedule must mirror what the send job will deliver.
     await db.commit()
-    from app.routers.schedule import enqueue_campaign_recalculate
+    from app.routers.schedule import enqueue_global_recalculate
 
-    await enqueue_campaign_recalculate(campaign_id, background_tasks)
+    await enqueue_global_recalculate(background_tasks)
     return {
         "ok": True,
         "status": cl.enrollment_status,
@@ -1553,8 +1553,8 @@ async def reconcile_personalized_status(
             await db.flush()
             await db.commit()
             if background_tasks is not None:
-                from app.routers.schedule import enqueue_campaign_recalculate
-                await enqueue_campaign_recalculate(campaign_id, background_tasks)
+                from app.routers.schedule import enqueue_global_recalculate
+                await enqueue_global_recalculate(background_tasks)
                 log.info(
                     "reconcile_personalized: campaign=%s no personalized seqs → %d → active",
                     campaign_id, to_active,
@@ -1632,8 +1632,8 @@ async def reconcile_personalized_status(
     if to_needs_custom > 0 or to_active > 0:
         await db.commit()
         if background_tasks is not None:
-            from app.routers.schedule import enqueue_campaign_recalculate
-            await enqueue_campaign_recalculate(campaign_id, background_tasks)
+            from app.routers.schedule import enqueue_global_recalculate
+            await enqueue_global_recalculate(background_tasks)
             log.info(
                 "reconcile_personalized: campaign=%s mode=%s → needs_custom=%d → active=%d checked=%d",
                 campaign_id, campaign_mode, to_needs_custom, to_active, len(campaign_leads),
@@ -1768,8 +1768,8 @@ async def write_custom_email(
             lead_transitioned = True
             await db.flush()
             await db.commit()
-            from app.routers.schedule import enqueue_campaign_recalculate
-            await enqueue_campaign_recalculate(campaign_id, background_tasks)
+            from app.routers.schedule import enqueue_global_recalculate
+            await enqueue_global_recalculate(background_tasks)
             log.info(
                 "write_custom_email: lead %s campaign %s all custom emails written → active; triggering recalc",
                 lead_id, campaign_id,
@@ -1780,8 +1780,8 @@ async def write_custom_email(
         lead_transitioned = True
         await db.flush()
         await db.commit()
-        from app.routers.schedule import enqueue_campaign_recalculate
-        await enqueue_campaign_recalculate(campaign_id, background_tasks)
+        from app.routers.schedule import enqueue_global_recalculate
+        await enqueue_global_recalculate(background_tasks)
         log.info(
             "write_custom_email: lead %s campaign %s ASAP mode — first custom email written → active; triggering recalc",
             lead_id, campaign_id,
@@ -1789,8 +1789,8 @@ async def write_custom_email(
     elif campaign_mode == "asap":
         # Already active — still trigger recalc so the newly-written email gets scheduled
         await db.commit()
-        from app.routers.schedule import enqueue_campaign_recalculate
-        await enqueue_campaign_recalculate(campaign_id, background_tasks)
+        from app.routers.schedule import enqueue_global_recalculate
+        await enqueue_global_recalculate(background_tasks)
         log.info(
             "write_custom_email: lead %s campaign %s ASAP mode — new custom email written; triggering recalc",
             lead_id, campaign_id,
@@ -2599,8 +2599,8 @@ async def bulk_remove_leads_from_campaign(
 
     await db.commit()
 
-    from app.routers.schedule import enqueue_campaign_recalculate
-    await enqueue_campaign_recalculate(campaign_id, background_tasks)
+    from app.routers.schedule import enqueue_global_recalculate
+    await enqueue_global_recalculate(background_tasks)
 
     log.info(
         "bulk_remove_leads: campaign=%s removed=%s",
@@ -2633,9 +2633,9 @@ async def remove_lead_from_campaign(
     await db.delete(cl)
     await db.flush()
     await db.commit()
-    from app.routers.schedule import enqueue_campaign_recalculate
+    from app.routers.schedule import enqueue_global_recalculate
 
-    await enqueue_campaign_recalculate(campaign_id, background_tasks)
+    await enqueue_global_recalculate(background_tasks)
     log.info("remove_lead: campaign=%s lead=%s", campaign_id, lead_id)
     return {"ok": True}
 

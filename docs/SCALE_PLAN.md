@@ -52,7 +52,7 @@ Evidence:
 - **Durable jobs:** `BackgroundJob` table, partial unique dedupe index, `FOR UPDATE SKIP LOCKED` claim, leases + heartbeat, exponential retry, terminal failure, retention, and `rerun_requested` so a mutation arriving mid-run causes exactly one follow-up run. Startup no longer performs a global recalculation.
 - **Recalculation serialization:** one session-scoped Postgres advisory lock covers every queue rebuild (global and campaign), so workers cannot rewrite shared inbox capacity concurrently. SQLite keeps a no-op path for deterministic tests.
 - **Scoped recalculation:** keyset-chunked eligible enrollments, partials-first ordering, shared bounded capacity cache, paused handling, variant assignment in bounded `QueueSlot.id` chunks, idempotent retries, delete-safe.
-- **Routing policy:** automatic queue-shaping mutations enqueue a durable *global* rebuild (no idle capacity left behind); only explicit `POST /campaigns/{id}/recalculate-queue` uses the scoped campaign rebuild.
+- **Routing policy:** automatic queue-shaping mutations enqueue a durable *global* rebuild (no idle capacity left behind); reply classification repairs only the affected enrollments; only explicit `POST /campaigns/{id}/recalculate-queue` uses the scoped campaign rebuild.
 - **Contracts:** `docs/QUEUE_RULES.md` lists the non-negotiable rules; `tests/test_queue_contract.py` pins weekday/window/order/no-early/no-waste and uses the smoke validator as authority.
 
 Evidence:
