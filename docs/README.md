@@ -273,8 +273,8 @@ curl -X POST http://localhost:8000/api/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username": "admin", "password": "yourpassword"}'
 
-# List all campaigns (with Bearer token)
-curl http://localhost:8000/api/campaigns \
+# List campaigns (one page; page/page_size/search/sort are supported)
+curl "http://localhost:8000/api/campaigns?page=1&page_size=50" \
   -H "Authorization: Bearer <access_token>"
 
 # Add leads to a campaign

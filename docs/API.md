@@ -191,7 +191,7 @@ manipulated via `time_offset_days`).
 
 ### `GET /api/system-health`
 
-Aggregated health snapshot for all monitored services. The frontend **System Health** page polls this endpoint to show live operational status without multiple round-trips.
+Aggregated health snapshot for all monitored services. The frontend **System Health** page polls this endpoint to show live operational status without multiple round-trips. The response is cached for 15 seconds so page-load bursts do not repeat provider/tracking-domain probes; pass `?refresh=true` to force a fresh snapshot.
 
 **Response:**
 
@@ -271,7 +271,17 @@ Aggregated health snapshot for all monitored services. The frontend **System Hea
   },
   "flags": {
     "test_mode": false
-  }
+  },
+  "durable_jobs": {
+    "queued": 3,
+    "running": 1,
+    "backlog": 4,
+    "failed": 0,
+    "completed": 812,
+    "oldest_queued_at": "2026-03-15T13:58:00Z",
+    "active_by_kind": { "recalculate_global": 1, "webhook_delivery": 3 }
+  },
+  "db_pool": { "size": 5, "checked_out": 2, "overflow": 0 }
 }
 ```
 
@@ -283,9 +293,9 @@ The `tracking_domain_status` field for each inbox is `"ok"`, `"error"`, or `null
 
 ### `GET /api/campaigns`
 
-List all campaigns with aggregated stats.
+One page of campaigns with aggregated stats. Query: `page` (default 1), `page_size` (1–200, default 50), `search` (name substring), `sort` (`priority`, `name`, `created`).
 
-**Response:** Array of campaign objects, each including a `stats` object:
+**Response:** `{ "items": [...], "total": 4200, "page": 1, "page_size": 50 }`, where each item includes a `stats` object:
 
 ```json
 {
@@ -319,6 +329,10 @@ List all campaigns with aggregated stats.
   }
 }
 ```
+
+### `GET /api/campaigns/options`
+
+Lightweight picker data. Query: `search`, `limit` (1–1000, default 200). **Response:** `[{ "id": 1, "name": "Q1 Outreach", "paused": false, "priority": 0 }]`.
 
 ### `GET /api/campaigns/has-leads`
 
@@ -455,6 +469,60 @@ Delete a variant. Existing email logs referencing the variant are preserved.
 
 ---
 
+## Queue and sent history
+
+### `GET /api/campaigns/{id}/queue`
+
+One page of scheduled slots, oldest first.
+
+| Query | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | int | `1` | 1-based page |
+| `page_size` | int | `100` | 1–500 |
+| `lead_email` | string | — | Only this lead's slots |
+
+**Response:** `{ "items": [...], "total": 16034, "page": 1, "page_size": 100, "has_more": true }`
+
+### `GET /api/campaigns/{id}/queue/summary`
+
+Queue shape without loading slots: totals, first/last scheduled date, slots per day, slots per inbox, and `incomplete_leads` (leads whose earliest pending step skips one that was never sent).
+
+### `POST /api/campaigns/{id}/recalculate-queue`
+
+Start a queue rebuild in the background. **Response:** `{ "queued": true }`
+
+### `GET /api/campaigns/{id}/sent/page`
+
+Paginated sent history with the same `page` / `page_size` / `lead_email` parameters and response shape as the queue page.
+
+| Query | Type | Default | Description |
+| --- | --- | --- | --- |
+| `filter` | string | `all` | `all`, `opened`, `clicked`, `replied`, `interested`, `not_opened`, `bounced`, `unsubscribed` |
+
+The unpaginated `GET /api/campaigns/{id}/sent` still returns every sent email (with variant and interest per row) for API compatibility.
+
+---
+
+## Analytics
+
+### `GET /api/analytics/daily`
+
+Per-day, per-campaign totals for a date range. Query: `start_date`, `end_date` (inclusive `YYYY-MM-DD`) and required repeated `campaign_id` (1–50 ids). Use `/summary` for global totals.
+
+### `GET /api/analytics/summary`
+
+One row per day aggregated across the campaign dimension (or the selected `campaign_id`s). Same `start_date`/`end_date` bounds as `/daily`; `campaign_id` is optional here (omitted means all campaigns). **Response:** `[{ "date": "2026-03-02", "sent": 120, "total_opens": 40, "unique_opens": 31, "total_clicks": 8, "unique_clicks": 7, "total_replies": 3 }]`.
+
+### `GET /api/analytics/campaigns`
+
+Paginated per-campaign metrics for a range. Query: `start_date`, `end_date`, `page`, `page_size` (1–200), `search`, `sort` (`sent`, `replies`, `clicks`, `name`) and optional repeated `campaign_id` (max 50). Only campaigns that sent in the range are listed. **Response:** `{ "items": [{ "campaign_id", "campaign_name", "leads", "sent", "total_opens", "unique_opens", "total_clicks", "unique_clicks", "replies", "all_time_sent", "pending" }], "total", "page", "page_size" }`.
+
+### `GET /api/analytics/leads`
+
+Distinct leads that received at least one email in the range. Query: `start_date`, `end_date` and optional repeated `campaign_id`. **Response:** `{ "leads": 1204 }`. Distinct across the whole range, so per-day counts must not be summed.
+
+---
+
 ## Leads
 
 Leads represent contacts. **Creating a lead without enrolling them in a campaign is not supported** — use `POST /api/campaigns/{id}/leads` (or CSV import on a campaign) to create and enroll. The global **`/api/leads`** routes below are for listing, exporting, updating, deleting, and recovering leads across all campaigns (used by the **Leads** page in the app).
@@ -465,9 +533,9 @@ Leads represent contacts. **Creating a lead without enrolling them in a campaign
 
 #### `GET /api/leads`
 
-List leads with optional filters. Each item includes enrollments and verification state.
+Lean list of leads, capped at `limit` rows (default 500, max 1000). Use `GET /api/leads/page` for pages and totals; use `GET /api/leads/{id}` for `custom_data` and the interaction timeline.
 
-**Query params:**
+**Query params:** `q`, `status`, `bad_only`, `interest` (below) plus `limit`.
 
 | Param | Type | Description |
 |---|---|---|
@@ -478,19 +546,23 @@ List leads with optional filters. Each item includes enrollments and verificatio
 
 **Filter stacking:** `q`, `bad_only`, `status`, and `interest` are combined with **AND** when more than one is set. When both **`status`** (enrollment) and **`interest`** are set, the match is a **single** enrollment that satisfies **both** (same `CampaignLead` row). When **`status`** is `invalid` or `replied`, the interest condition still applies via a separate enrollment `EXISTS` (any campaign).
 
-**Response:** Array of lead objects:
+**Response:** Array of lean lead rows (`id`, `email`, `name`, `provider`, `email_verification_status`, `created_at`, `campaigns`). `custom_data` and `interactions` are only returned by the detail endpoint.
+
+#### `GET /api/leads/page`
+
+Paged form of the same selection. Query: the same filters plus `page` (default 1) and `page_size` (default 100, max 500). **Response:** `{ "items": [...], "total": 120000, "page": 1, "page_size": 100, "has_more": true }`. Items are lean rows; a page issues a fixed number of queries (no per-lead history load).
 
 | Field | Description |
 |---|---|
 | `id`, `email`, `name` | Core lead fields |
-| `custom_data` | Object of custom template fields |
 | `provider` | Detected email provider (e.g. Google / Microsoft), or `null` |
 | `email_verification_status` | Typically `valid`, `invalid`, `pending`, or `null` (other provider values may appear) |
-| `pre_send_decision` | `allow`, `hold`, `deny`, `error_allow`, `error_hold`, or `null` when the pre-send hook has not been asked (see [PRE_SEND_HOOK.md](PRE_SEND_HOOK.md)) |
-| `pre_send_check` | Details of that decision: `reason`, `reference`, `error`, `checked_at`, `retry_at`, `host`; `null` until asked |
 | `created_at` | Creation timestamp |
-| `campaigns` | Per enrollment: `campaign_id`, `campaign_public_id`, `campaign_name`, `enrolled_at`, **`status`** (enrollment), **`interest`** (reply intent), **`opened`**, **`clicked`**, **`replied`** (booleans for that campaign), `sending_paused` |
-| `interactions` | On **`GET /api/leads/{id}`** only: merged timeline of outbound sends and inbound mirrored messages / reply markers (see below). Empty on list. |
+| `campaigns` | Per enrollment: `campaign_id`, `campaign_public_id`, `campaign_name`, `enrolled_at`, **`status`** (enrollment), **`interest`** (reply intent), **`opened`**, **`clicked`**, **`replied`** (booleans for that campaign), `sending_paused`, `from_inbox_email` |
+| `custom_data` | **Detail endpoint only** (`GET /api/leads/{id}`): object of custom template fields |
+| `pre_send_decision` | **Detail endpoint only:** `allow`, `hold`, `deny`, `error_allow`, `error_hold`, or `null` when the pre-send hook has not been asked (see [PRE_SEND_HOOK.md](PRE_SEND_HOOK.md)) |
+| `pre_send_check` | **Detail endpoint only:** details of that decision: `reason`, `reference`, `error`, `checked_at`, `retry_at`, `host`; `null` until asked |
+| `interactions` | **Detail endpoint only:** merged timeline of outbound sends and inbound mirrored messages / reply markers (see below). Empty on list. |
 
 #### `GET /api/leads/export`
 
@@ -498,11 +570,11 @@ Download leads as **CSV** (`text/csv`). Uses the **same filters** as `GET /api/l
 
 **Columns:** `id`, `email`, `name`, `email_verification_status`, `campaigns` (semicolon-separated names), **`enrollments_json`** (JSON array of per-campaign enrollment slices: `campaign_id`, `campaign_public_id`, `campaign_name`, `status`, `interest`, `opened`, `clicked`, `replied`, `sending_paused`), `enrolled_earliest` (ISO date), then every **`custom_data` key** (sorted alphabetically). Object/array values in `custom_data` are JSON-encoded in the cell.
 
-**Response:** File download (`Content-Disposition: attachment; filename="leads_export.csv"` or `leads_bounced_invalid.csv` when `bad_only=true`).
+**Response:** Streamed file download (`Content-Disposition: attachment; filename="leads_export.csv"` or `leads_bounced_invalid.csv` when `bad_only=true`). Rows are produced in bounded batches, so the export does not hold the selection in memory.
 
 #### `POST /api/leads/bulk-delete`
 
-Delete many leads in one request. Removes associated `EmailLog` and `LeadReply` rows per lead, then runs a **single** full queue recalculation if any lead was deleted.
+Delete many leads in one request. Removes each lead's enrollments, queue slots, email logs, replies, notifications and unsubscribe tokens, then runs a **single** full queue recalculation if any lead was deleted. Explicit `lead_ids` are capped at 5,000; use `all_selected` with `filters`/`excluded_ids` for a larger selection.
 
 **Body:**
 
@@ -512,9 +584,13 @@ Delete many leads in one request. Removes associated `EmailLog` and `LeadReply` 
 
 **Response:** `{ "ok": true, "deleted": 3 }`
 
+#### `POST /api/leads/bulk-delete-selection`
+
+Delete a filtered selection without listing every id. **Body:** `{ "all_selected": true, "excluded_ids": [12, 34], "filters": { "q": "...", "status": "active", "bad_only": false, "interest": "interested" } }`. The selection is walked in keyset batches, so it is not limited to 5,000; it triggers one full queue recalculation when anything was deleted.
+
 #### `POST /api/leads/bulk-status`
 
-Set the same **enrollment status** on **every** `CampaignLead` row for each given lead. Triggers **one** full queue recalculation if anything changed.
+Set the same **enrollment status** on **every** `CampaignLead` row for each given lead. Triggers **one** full queue recalculation if anything changed. Either pass `lead_ids` (capped at 5,000) or `all_selected: true` with the same `filters`/`excluded_ids` as the leads list.
 
 **Body:**
 
@@ -770,11 +846,40 @@ Export the campaign's leads as a CSV file.
 
 Import leads from a CSV file. Expects an `email` column; `name` and any extra columns become `custom_data`. Reserved columns (not merged into `custom_data`): **`status`**, **`interest`**, **`email_verification_status`** (same semantics as bulk add).
 
-**Query params:** `skip_duplicates` (default `true`), `verify_emails` (default `false`)
+**Query params:** `skip_duplicates` (default `true`), `verify_emails` (default `false`), `confirm_only` (default `false`; validate and return counts without writing)
 
 **Form data:** `file` (multipart CSV upload)
 
-**Response:** Same shape as the bulk add response.
+**Response:** `{ "ok": true, "added", "already_enrolled", "duplicate_leads", "duplicates_in_batch", "errors", "total_rows", "verification_queued" }`.
+
+### `POST /api/campaigns/{id}/leads/import/async`
+
+Queue the same CSV import as a durable background job. The upload is staged on disk and each batch commits with its row offset, so a restart resumes the import instead of losing it. Accepts the same multipart `file` plus `skip_duplicates` and `verify_emails` query params.
+
+**Response:** `{ "job_id": 42, "status": "queued", "row_offset": 0 }`
+
+### `GET /api/campaigns/{id}/leads/import/{job_id}`
+
+Progress for a queued import.
+
+**Response:**
+
+```json
+{
+  "job_id": 42,
+  "status": "running",
+  "row_offset": 1500,
+  "added": 1490,
+  "already_enrolled": 10,
+  "duplicates_in_batch": 0,
+  "errors": 0,
+  "total_rows": 1500,
+  "duplicate_leads": [],
+  "error": ""
+}
+```
+
+`status` is `queued`, `running`, `completed` or `failed`. `row_offset` is the number of CSV data rows committed so far.
 
 ---
 
@@ -875,13 +980,13 @@ View and manage the global sending schedule across all campaigns.
 
 ### `GET /api/schedule/sent`
 
-All sent emails across all campaigns, including open and click event details.
+One page of sent emails across campaigns. Query: `days_back` (default 30), `limit` (default 200, max 1000), `offset`, `campaign_id`, `q` (lead/name/subject/campaign/inbox substring), `include_body` (default false), `include_events` (default false).
 
-**Response:** Array of sent email objects with `opens[]`, `clicks[]`, `opened`, `clicked` flags.
+**Response:** Array of sent email rows; body and open/click event lists are included only when requested. Per-row detail: `GET /api/schedule/sent/{log_id}`.
 
 ### `GET /api/schedule/scheduled`
 
-All upcoming queue slots across all campaigns.
+One page of upcoming queue slots. Query: `days_ahead` (default 30), `limit` (default 200, max 1000), `offset`, `campaign_id`, `q`, `include_body` (default false). Per-row detail: `GET /api/schedule/scheduled/{slot_id}`.
 
 ### `GET /api/schedule/stats`
 
@@ -996,6 +1101,7 @@ Get the server's base URL, CNAME target (when the legacy custom-domain workflow 
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `version` | string | Running app version (same value as `/api/system-health`) |
 | `base_url` | string | Configured application base URL |
 | `cname_target` | string | Hostname derived from `base_url` for CNAME instructions |
 | `custom_tracking_cname_ui_enabled` | boolean | `false` on prebuilt image deployments (`QUICKLY_PREBUILT_IMAGE=1`) unless `QUICKLY_TRACKING_CNAME_UI=1` — operators use Beacon for custom tracking hostnames instead |
@@ -1419,36 +1525,7 @@ Send a real test email using the campaign's first inbox.
 
 ---
 
-## Queue
-
-### `GET /api/campaigns/{id}/queue`
-
-List pending queue slots for a campaign.
-
-**Response:**
-
-```json
-[
-  {
-    "slot_id": 100,
-    "scheduled_date": "2026-01-20",
-    "position_in_day": 3,
-    "sequence_index": 1,
-    "inbox_id": 2,
-    "inbox_email": "outreach@gmail.com",
-    "lead_email": "alice@example.com",
-    "lead_name": "Alice"
-  }
-]
-```
-
-### `GET /api/campaigns/{id}/sent`
-
-Sent email history for a campaign, including variant and interest status per row.
-
-### `POST /api/campaigns/{id}/recalculate-queue`
-
-Recalculate queue for a specific campaign after sequence or setting changes.
+## Campaign step analytics
 
 ### `GET /api/campaigns/{id}/analytics/steps`
 
