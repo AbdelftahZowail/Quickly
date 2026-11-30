@@ -282,4 +282,3 @@ async def test_scoped_campaign_recalc_keeps_other_campaign_variants(db, monkeypa
     other_variants = {v for clid, v in rows if clid in other_ids}
     assert target_variants == {None}
     assert other_variants == {variant_by_campaign[other.id]}
-

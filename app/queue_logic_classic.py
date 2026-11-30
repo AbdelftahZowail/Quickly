@@ -1771,5 +1771,3 @@ async def recalculate_queue_round_robin(
         "(batch_size=%d, total_capacity=%d/day)",
         total_reserved, num_campaigns, batch_size, total_daily_capacity,
     )
-
-
