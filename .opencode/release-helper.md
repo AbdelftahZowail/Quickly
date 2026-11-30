@@ -17,7 +17,7 @@ against the actual repo state (`git log`, `git tag --sort=-v:refname | head`,
 > Lives at `.opencode/release-helper.md` on purpose: the **super-vibe** ship
 > skill looks for exactly this path.
 
-- **Last released version:** `v2.8.0` (tag `v2.8.0`)
+- **Last released version:** `v2.8.1` (tag `v2.8.1`)
 - **Version source of truth:** the **git tag** — there is no version file. The
   tag is passed to the image build as `QUICKLY_VERSION` (build arg) and the app
   strips the leading `v` for the wire format; a source/dev build reports
@@ -123,10 +123,20 @@ Release is the source of truth.
 
 - **No version file.** The tag is the version; `QUICKLY_VERSION` is injected at
   build time. Bumping a file is neither needed nor correct.
+- **Response shapes are the public API.** A changed default is a major change.
+  New shapes must be opt-in (`page`/`page_size`, `fields=lean`) and the old
+  default kept; 2.8.0 shipped paged envelopes and lean leads as defaults and
+  broke n8n/MCP clients, which 2.8.1 had to restore. `tests/test_api_compat.py`
+  pins the default and opt-in shapes of every changed endpoint.
 - **Dev DB exposure.** The dev compose publishes Postgres on `0.0.0.0` with
   default creds — development only; do not treat it as production. Ports:
   `docker-compose.dev.yml` → `5433`; `docker-compose-not-host.dev.yml` and
   `docker-compose.no-caddy.dev.yml` → `5434`.
+- **Image rollback is a workflow, not a local push.** Docker Hub credentials
+  exist only as CI secrets; `docker push`/`imagetools create` from this box
+  fails with `insufficient_scope`. Run `retag.yml` (`gh workflow run retag.yml
+  -f source=azowail/quickly:vX.Y.Z -f target=azowail/quickly:latest`) and
+  confirm both digests match.
 - **`brag-output/`-style media must never be committed.** Stage explicit paths.
 - **`app/database.py` owns migrations** (`Base.metadata.create_all`; new columns
   are added with idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS`). Any schema
@@ -156,6 +166,23 @@ Release is the source of truth.
 
 ## Releases
 
+- **v2.8.1** (2026-11-30) — API compatibility patch for v2.8.0. Every changed
+  shape defaults to v2.7.0 again: campaigns list and campaign queue are plain
+  arrays unless `page`/`page_size` is sent; `/leads` returns full
+  `LeadResponse` objects unless `fields=lean` or `limit` is sent;
+  `analytics/daily` is global when `campaign_id` is absent and accepts any
+  number of ids; schedule `limit` is back to 1000/5000; bulk endpoints chunk
+  any explicit-id count; MCP `list_leads` returns the full array unless paged.
+  The bundled frontend and n8n node already send the opt-in parameters.
+  `latest` was rolled back to v2.7.0 before this release with the new
+  `retag.yml` workflow, and v2.8.0's notes carry a compatibility warning.
+  Gates: `tests/test_api_compat.py` pins both directions (8), full suite
+  954/34/5, boot smoke PASS, frontend build. Independent verifier
+  `VERDICT: SHIP` on the patch and again on the delta (MCP default, daily id
+  cap, docs). Dispatch run `46423721421` succeeded; tag-push duplicate
+  `46423685332` cancelled. Image digest
+  `sha256:1b2d8a82345c864ebebd81032e39ff8c5e7e1ff2d02877a3a965b348f1c77a1b`
+  == `:latest`; hub feed restarted and lists 2.8.1 first.
 - **v2.8.0** (2026-11-30) — queue hardening and fail-safe release. Atomic
   chunked rebuild (never empties the queue, past the 32,767 bind-param limit;
   verified at 120,000 enrollments), 45-day rolling horizon with a daily
