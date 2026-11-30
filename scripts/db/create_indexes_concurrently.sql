@@ -28,13 +28,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_queue_slot_scheduled_date_pos_id
     ON queue_slot (scheduled_date, position_in_day, id);
 DROP INDEX CONCURRENTLY IF EXISTS ix_queue_slot_scheduled_date_pos;
 
--- Durable queue recalculation jobs (table is created by startup migrations).
-CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_background_job_ready
-    ON background_job (status, run_at);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_background_job_kind
-    ON background_job (kind, status);
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_background_job_active_dedupe
-    ON background_job (dedupe_key) WHERE status IN ('queued', 'running');
+-- background_job is created empty by the new version's startup, which also
+-- creates its indexes; a pre-upgrade run cannot reference it.
 
 -- Retention sweeps and event-time queries filter on these columns alone.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_email_open_opened_at

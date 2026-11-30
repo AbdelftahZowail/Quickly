@@ -186,11 +186,17 @@ async function runCampaign(
         path: '/api/campaigns/has-leads',
       })) as IDataObject;
     case 'getQueue': {
-      const res = (await quicklyRequest.call(ctx, credentials, {
-        method: 'GET',
-        path: `/api/campaigns/${cid}/queue?page_size=200`,
-      })) as IDataObject;
-      return (res.items ?? res) as IDataObject;
+      const items: IDataObject[] = [];
+      for (let page = 1; ; page += 1) {
+        const res = (await quicklyRequest.call(ctx, credentials, {
+          method: 'GET',
+          path: `/api/campaigns/${cid}/queue?page=${page}&page_size=200`,
+        })) as IDataObject;
+        const batch = (res.items ?? []) as IDataObject[];
+        items.push(...batch);
+        if (batch.length === 0 || items.length >= Number(res.total ?? items.length)) break;
+      }
+      return items as unknown as IDataObject;
     }
     case 'getSent':
       return (await quicklyRequest.call(ctx, credentials, {
