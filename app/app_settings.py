@@ -27,6 +27,19 @@ TELEMETRY_ENABLED_KEY = "telemetry_enabled"
 SCHEDULING_STRATEGY_KEY = "scheduling_strategy"  # "priority" (default) | "round_robin"
 # ISO-8601 UTC timestamp; bumped when a global queue recalculation completes successfully.
 GLOBAL_RECALC_FINISHED_AT_KEY = "global_recalc_finished_at"
+# Queue audit bookkeeping (app/queue_audit.py).  The state is a bounded JSON
+# ring of the last eight days of runs/violations/repairs.
+QUEUE_AUDIT_STATE_KEY = "queue_audit_state"
+QUEUE_AUDIT_LAST_REPAIR_AT_KEY = "queue_audit_last_repair_at"
+# Set when the audit latches to the legacy engine after repeated incidents.
+QUEUE_AUDIT_LEGACY_LATCHED_KEY = "queue_audit_legacy_latched"
+# ISO timestamp of the operator's last explicit switch back to v2.  Fallback
+# only counts incidents created after it, so a manual reset is not undone by
+# the incidents that caused the previous switch.
+QUEUE_AUDIT_LATCH_CLEARED_AT_KEY = "queue_audit_latch_cleared_at"
+# ISO timestamps (bounded JSON list) of legacy trial runs that beat the current
+# queue health score.  Reaching the threshold latches the install to legacy.
+QUEUE_AUDIT_LEGACY_WINS_KEY = "queue_audit_legacy_wins"
 GMAIL_PUSH_TOPIC_KEY = "gmail_push_topic"
 GMAIL_PUSH_WEBHOOK_TOKEN_KEY = "gmail_push_webhook_token"
 GMAIL_REPLY_SYNC_INTERVAL_MINUTES_KEY = "gmail_reply_sync_interval_minutes"

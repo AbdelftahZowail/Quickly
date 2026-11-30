@@ -1,9 +1,10 @@
 import { useEffect, useState, useRef } from 'react';
 import { api, apiCache } from '../api';
-import { useLoading } from '../context/LoadingContext';
+import { useVisibleInterval } from '../utils/useVisibleInterval';
 import { useNotify } from '../context/NotificationContext';
-import { useConfirm } from '../context/ConfirmContext';
 import { useAppMode } from '../context/AppModeContext';
+import { useAuth } from '../context/AuthContext';
+import { useSystemHealth } from '../context/SystemHealthContext';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import EmailContent from '../components/EmailContent';
@@ -18,12 +19,7 @@ import {
 const DAY_NAMES = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 const SCHEDULE_DAYS_BACK = 7;
 const SCHEDULE_DAYS_AHEAD = 3;
-const SCHEDULE_LIMIT = 5000;
-
-function buildQuery(path, params) {
-  const query = new URLSearchParams(params).toString();
-  return query ? `${path}?${query}` : path;
-}
+const SCHEDULE_PAGE_SIZE = 200;
 
 // ── Email Preview Modal for schedule items ────────────────────────────────────
 function ScheduleEmailPreviewModal({ item, onClose }) {
@@ -124,21 +120,44 @@ function escapeHtml(s){
 }
 
 export default function Schedule() {
-  const loading = useLoading();
   const notify = useNotify();
   const { isProduction } = useAppMode();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const { rawData: healthData, refresh: refreshHealth } = useSystemHealth();
+  const queue = healthData?.queue;
+  const [engineBusy, setEngineBusy] = useState(false);
+  const [auditDismissed, setAuditDismissed] = useState(false);
 
-  const [sent, setSent] = useState(() => apiCache.get('/schedule/sent') || []);
-  const [scheduled, setScheduled] = useState(() => apiCache.get('/schedule/scheduled') || []);
+  const switchEngine = async (mode) => {
+    setEngineBusy(true);
+    try {
+      await api.post('/system-health/queue-mode', { mode });
+      setAuditDismissed(false);
+      refreshHealth();
+      notify({ type: 'success', message: mode === 'legacy' ? 'Switched to the previous engine' : 'Switched to the new engine' });
+    } catch (e) {
+      notify({ type: 'error', message: e.message || 'Could not switch engines' });
+    } finally {
+      setEngineBusy(false);
+    }
+  };
+
+  const [sent, setSent] = useState([]);
+  const [scheduled, setScheduled] = useState([]);
   const [stats, setStats] = useState(() => apiCache.get('/schedule/stats') || {});
   const [serverStatus, setServerStatus] = useState(() => apiCache.get('/status') || {});
   const [strategy, setStrategy] = useState('priority');
   const [timeToNext, setTimeToNext] = useState('');
-  const confirm = useConfirm();
 
   const [campaignFilter, setCampaignFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [searchFilter, setSearchFilter] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [campaignOptions, setCampaignOptions] = useState([]);
+  const [sentHasMore, setSentHasMore] = useState(false);
+  const [scheduledHasMore, setScheduledHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState('');
 
   const [pastExpanded, setPastExpanded] = useState(false);
   const [scheduledExpanded, setScheduledExpanded] = useState(true);
@@ -147,16 +166,10 @@ export default function Schedule() {
 
   const [daysBack, setDaysBack] = useState(SCHEDULE_DAYS_BACK);
   const [daysAhead, setDaysAhead] = useState(SCHEDULE_DAYS_AHEAD);
-  const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [initialLoaded, setInitialLoaded] = useState(false);
-  const sentinelRef = useRef(null);
-  const isLoadingMoreRef = useRef(false);
 
   // button states for recalc/validate so React can re-render correctly
   const [recalcState, setRecalcState] = useState({ busy: false, text: '⚡ Recalculate All Campaigns' });
   const [validateState, setValidateState] = useState({ busy: false, text: '🔍 Validate Queue' });
-
-  const filterCampaignOptions = useRef([]);
 
   const ensureDetail = async (item) => {
     try {
@@ -180,35 +193,41 @@ export default function Schedule() {
     return item;
   };
 
-  const loadData = async (opts = {}) => {
-    // loading.start();
+  const scheduleParams = (offset) => {
+    const params = new URLSearchParams({
+      limit: String(SCHEDULE_PAGE_SIZE),
+      offset: String(offset),
+    });
+    if (campaignFilter) params.set('campaign_id', campaignFilter);
+    if (debouncedSearch) params.set('q', debouncedSearch);
+    return params;
+  };
+
+  const loadData = async (signal) => {
     try {
-      const effectiveBack = opts.daysBack ?? daysBack;
-      const effectiveAhead = opts.daysAhead ?? daysAhead;
-    const [s, sch, st, srv, stratData] = await Promise.all([
-      api.get(buildQuery('/schedule/sent', {
-        days_back: effectiveBack,
-        limit: SCHEDULE_LIMIT,
-        offset: 0,
-        include_body: true,
-        include_events: false,
-      })).catch(() => []),
-      api.get(buildQuery('/schedule/scheduled', {
-        days_ahead: effectiveAhead,
-        limit: SCHEDULE_LIMIT,
-        offset: 0,
-        include_body: true,
-      })).catch(() => []),
-        api.get('/schedule/stats').catch(() => ({})),
-        api.get('/status').catch(() => ({})),
-        api.get('/settings/scheduling-strategy').catch(() => ({})),
+      const sentParams = scheduleParams(0);
+      sentParams.set('days_back', String(daysBack));
+      const schedParams = scheduleParams(0);
+      schedParams.set('days_ahead', String(daysAhead));
+      const guard = (fallback) => (e) => {
+        if (e.name === 'AbortError') throw e;
+        return fallback;
+      };
+      const [s, sch, st, srv, stratData] = await Promise.all([
+        api.get(`/schedule/sent?${sentParams}`, { signal }).catch(guard([])),
+        api.get(`/schedule/scheduled?${schedParams}`, { signal }).catch(guard([])),
+        api.get('/schedule/stats', { signal }).catch(guard({})),
+        api.get('/status', { signal }).catch(guard({})),
+        api.get('/settings/scheduling-strategy', { signal }).catch(guard({})),
       ]);
+      if (signal?.aborted) return;
       setSent(s);
       setScheduled(sch);
+      setSentHasMore(s.length === SCHEDULE_PAGE_SIZE);
+      setScheduledHasMore(sch.length === SCHEDULE_PAGE_SIZE);
       setStats(st);
       setServerStatus(srv);
       setStrategy(stratData.scheduling_strategy || 'priority');
-      const camps = new Map();
       // reset countdown first so stale values disappear when schedule is empty
       setTimeToNext('');
       // compute delay until next scheduled email using server timestamp (if
@@ -229,44 +248,51 @@ export default function Schedule() {
           setTimeToNext('none');
         }
       }
-      [...s, ...sch].forEach(e => {
-        if (e.campaign_id && e.campaign_name) camps.set(e.campaign_id, e.campaign_name);
-      });
-      filterCampaignOptions.current = [...camps.entries()].sort((a,b) => a[1].localeCompare(b[1]));
     } catch (e) {
+      if (e.name === 'AbortError' || signal?.aborted) return;
       notify({ type: 'error', message: 'Failed to load schedule data' });
+    }
+  };
+
+  const loadMore = async (which) => {
+    setLoadingMore(which);
+    try {
+      if (which === 'sent') {
+        const params = scheduleParams(sent.length);
+        params.set('days_back', String(daysBack));
+        const rows = await api.get(`/schedule/sent?${params}`);
+        setSent(prev => [...prev, ...rows]);
+        setSentHasMore(rows.length === SCHEDULE_PAGE_SIZE);
+      } else {
+        const params = scheduleParams(scheduled.length);
+        params.set('days_ahead', String(daysAhead));
+        const rows = await api.get(`/schedule/scheduled?${params}`);
+        setScheduled(prev => [...prev, ...rows]);
+        setScheduledHasMore(rows.length === SCHEDULE_PAGE_SIZE);
+      }
     } finally {
-      // loading.stop();
+      setLoadingMore('');
     }
   };
 
   useEffect(() => {
-    loadData().then(() => setInitialLoaded(true));
-    // auto-refresh every 30s, similar to template UI
-    const id = setInterval(loadData, 30000);
-    return () => clearInterval(id);
-  }, [daysBack, daysAhead]);
+    const t = setTimeout(() => setDebouncedSearch(searchFilter.trim()), 300);
+    return () => clearTimeout(t);
+  }, [searchFilter]);
 
   useEffect(() => {
-    if (!initialLoaded) return;
-    const sentinel = sentinelRef.current;
-    if (!sentinel) return;
-    const observer = new IntersectionObserver(
-      async ([entry]) => {
-        if (!entry.isIntersecting || isLoadingMoreRef.current) return;
-        isLoadingMoreRef.current = true;
-        setIsLoadingMore(true);
-        const nextAhead = daysAhead + SCHEDULE_DAYS_AHEAD;
-        setDaysAhead(nextAhead);
-        await loadData({ daysAhead: nextAhead });
-        setIsLoadingMore(false);
-        isLoadingMoreRef.current = false;
-      },
-      { threshold: 0.1 }
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [daysAhead, initialLoaded]);
+    api.get('/campaigns/options?limit=1000')
+      .then(rows => setCampaignOptions(rows))
+      .catch(() => setCampaignOptions([]));
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadData(controller.signal);
+    return () => controller.abort();
+  }, [daysBack, daysAhead, campaignFilter, debouncedSearch]);
+
+  useVisibleInterval(loadData, 30000);
 
   const clearFilters = () => {
     setCampaignFilter('');
@@ -275,12 +301,7 @@ export default function Schedule() {
   };
 
   const matchesFilter = item => {
-    if (campaignFilter && String(item.campaign_id) !== campaignFilter) return false;
     if (statusFilter && item.type !== statusFilter) return false;
-    if (searchFilter) {
-      const hay = [item.lead_email, item.lead_name, item.subject, item.campaign_name, item.inbox_email].join(' ').toLowerCase();
-      if (!hay.includes(searchFilter.toLowerCase())) return false;
-    }
     return true;
   };
 
@@ -418,7 +439,8 @@ export default function Schedule() {
           <div className="time-col">{time}</div>
           <div className="status-col"><span className={`badge-status ${statusCls}`}>{statusLabel}</span></div>
           <div className="lead-col" title={item.lead_email}>
-            {/* {item.lead_email}{item.lead_status && <span className={`badge ${item.lead_status}`} style={{marginLeft:'0.3rem',fontSize:'0.75rem'}}>{item.lead_status}</span>} */}
+            {item.lead_email}
+            {item.lead_status && <span className={`badge ${item.lead_status}`} style={{marginLeft:'0.3rem',fontSize:'0.75rem'}}>{item.lead_status}</span>}
           </div>
           <div className="subj-col" title={subject}>{subject}</div>
           <div className="camp-col" title={item.campaign_name}>{item.campaign_name}</div>
@@ -570,6 +592,37 @@ export default function Schedule() {
           🕐 Times in campaign timezone
         </span>
       </div>
+      {queue?.mode === 'legacy' && (
+        <Card className="mb-4 p-3 border-l-4 border-amber-500 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm text-gray-700 dark:text-gray-200">
+            {queue.latched ? 'Using the previous engine after repeated repairs.' : 'Using the previous engine.'}
+          </span>
+          {isAdmin && (
+            <Button size="sm" variant="outline" disabled={engineBusy} onClick={() => switchEngine('v2')}>
+              Switch back to the new engine
+            </Button>
+          )}
+        </Card>
+      )}
+      {queue?.mode !== 'legacy' && (queue?.repairs || 0) > 0 && queue.legacy_available && isAdmin && !auditDismissed && (
+        <Card className="mb-4 p-3 border-l-4 border-amber-500 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm text-gray-700 dark:text-gray-200">
+            Scheduling repaired itself {queue.repairs} time{queue.repairs !== 1 ? 's' : ''}. Switch to the previous engine?
+          </span>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" disabled={engineBusy} onClick={() => switchEngine('legacy')}>
+              Switch to previous engine
+            </Button>
+            <button
+              className="text-gray-400 hover:text-gray-600 text-xl leading-none"
+              onClick={() => setAuditDismissed(true)}
+              aria-label="Dismiss"
+            >
+              ×
+            </button>
+          </div>
+        </Card>
+      )}
       <Card className="flex flex-wrap justify-between items-center mb-4 p-2">
         <div className="flex flex-wrap gap-4 items-center">
           {!isProduction && (
@@ -622,7 +675,7 @@ export default function Schedule() {
       <div className="cal-toolbar mb-4 flex flex-wrap gap-2 items-center">
         <select value={campaignFilter} onChange={e=>setCampaignFilter(e.target.value)} className="border rounded p-1 text-sm">
           <option value="">All campaigns</option>
-          {filterCampaignOptions.current.map(([id,name])=> <option key={id} value={id}>{name}</option>)}
+          {campaignOptions.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
         </select>
         <select value={statusFilter} onChange={e=>setStatusFilter(e.target.value)} className="border rounded p-1 text-sm">
           <option value="">All statuses</option>
@@ -656,8 +709,18 @@ export default function Schedule() {
       </div>
       <Card className="p-4" id="schedule-body">
         {renderSection()}
-        <div ref={sentinelRef} style={{ height: 1 }} />
-        {isLoadingMore && <p style={{ textAlign: 'center', padding: '0.5rem', color: 'var(--muted)' }}>Loading more…</p>}
+        <div className="flex gap-3 justify-center pt-3">
+          {pastExpanded && sentHasMore && (
+            <Button size="sm" variant="outline" disabled={loadingMore === 'sent'} onClick={() => loadMore('sent')}>
+              {loadingMore === 'sent' ? 'Loading…' : 'Load more sent'}
+            </Button>
+          )}
+          {scheduledExpanded && scheduledHasMore && (
+            <Button size="sm" variant="outline" disabled={loadingMore === 'scheduled'} onClick={() => loadMore('scheduled')}>
+              {loadingMore === 'scheduled' ? 'Loading…' : 'Load more scheduled'}
+            </Button>
+          )}
+        </div>
       </Card>
 
       {/* Email preview modal */}

@@ -19,9 +19,10 @@ from datetime import datetime
 import httpx
 import pytest
 
-from app import telemetry, telemetry_rollup
+from app import queue_audit, telemetry, telemetry_rollup
 from app.app_settings import get_telemetry_enabled, set_telemetry_enabled
 from app.models import (
+    BackgroundJob,
     AppSetting,
     Campaign,
     CampaignLead,
@@ -31,9 +32,11 @@ from app.models import (
     Inbox,
     Lead,
     LeadReply,
+    QueueIncident,
     Sequence,
     User,
 )
+from app.app_settings import put_setting
 from app.settings_manager import initialize_settings, settings
 
 # The complete literal wire contract. ``build_payload`` must emit exactly these
@@ -53,6 +56,8 @@ EXPECTED_PAYLOAD_KEYS = {
     "daily",
     "events",
     "features",
+    "queue",
+    "errors",
 }
 
 # Key NAMES that would indicate device/host/user fingerprinting if they ever
@@ -101,7 +106,26 @@ FORBIDDEN_KEYS = frozenset(
 
 OS_FAMILIES = {"linux", "windows", "macos", "other"}
 ARCH_FAMILIES = {"x86_64", "x86", "arm64", "arm", "other"}
-HEARTBEAT_KEYS = {"leads_count", "campaigns_count", "inboxes_count", "uptime_days"}
+HEARTBEAT_KEYS = {
+    "leads_count",
+    "campaigns_count",
+    "inboxes_count",
+    "uptime_days",
+    "queue_mode",
+    "queue_incidents",
+}
+QUEUE_KEYS = {"mode", "audit", "unresolved_incidents", "incidents", "mode_switched"}
+QUEUE_AUDIT_KEYS = {
+    "runs",
+    "violations",
+    "repairs",
+    "last_audit_at",
+    "last_result",
+    "by_code",
+}
+QUEUE_INCIDENT_KEYS = {"created_at", "severity", "reason_codes", "resolved", "mode"}
+QUEUE_INCIDENT_STRUCTURE_KEYS = QUEUE_INCIDENT_KEYS | {"before", "after"}
+SNAPSHOT_KEYS = {"generated_at", "counts", "campaigns", "inboxes", "slots", "queue", "sample"}
 DAILY_ROW_KEYS = {
     "date",
     "emails_sent",
@@ -226,7 +250,7 @@ async def test_build_payload_contains_only_allowlisted_aggregate_metadata(sessio
     # --- Exact top-level allowlist, pinned against the literal contract. ---
     assert set(payload) == telemetry.PAYLOAD_KEYS
     assert telemetry.PAYLOAD_KEYS == EXPECTED_PAYLOAD_KEYS
-    assert len(telemetry.PAYLOAD_KEYS) == 14
+    assert len(telemetry.PAYLOAD_KEYS) == 16
     # disk_gb was removed as over-collection and must never come back.
     assert "disk_gb" not in payload
 
@@ -277,6 +301,185 @@ async def test_build_payload_contains_only_allowlisted_aggregate_metadata(sessio
     assert payload["daily"][-1]["clicked"] == 1
     assert payload["daily"][-1]["replies"] == 1
     assert payload["daily"][-1]["replies_positive"] == 1
+
+
+@pytest.mark.asyncio
+async def test_queue_telemetry_is_allowlisted_and_carries_no_snapshots(session, monkeypatch):
+    monkeypatch.setenv("QUICKLY_VERSION", "2.4.0")
+    _configure_telemetry()
+
+    session.add(
+        QueueIncident(
+            severity="critical",
+            reason_codes=["over_capacity", "missing_next_step", "private@example.test"],
+            before_snapshot={
+                "generated_at": "2026-01-02T00:00:00Z",
+                "counts": {"campaigns": 1, "inboxes": 1, "slots": 4, "leaked_count": 9},
+                "campaigns": [
+                    {
+                        "campaign_hash": "hash-campaign",
+                        "priority": 0,
+                        "paused": False,
+                        "campaign_name": "private campaign",
+                    }
+                ],
+                "inboxes": [{"inbox_hash": "hash-inbox", "capacity": 50, "inbox_email": "private@example.test"}],
+                "slots": {"total": 4, "leaked_slot": True},
+                "sample": [
+                    {
+                        "lead_hash": "hash-lead",
+                        "campaign_hash": "hash-campaign",
+                        "sequence_index": 0,
+                        "inbox_hash": "hash-inbox",
+                        "day_offset": 1,
+                        "position": 1,
+                        "status": "active",
+                        "interest": None,
+                        "lead_email": "private@example.test",
+                        "lead_name": "Private Name",
+                    }
+                ],
+                "leaked_email": "private@example.test",
+            },
+            after_snapshot={"leaked_body": "Private Message Body"},
+            mode="v2",
+            resolved=False,
+            details={"secret": "private@example.test"},
+        )
+    )
+    session.add(
+        QueueIncident(
+            severity="info",
+            reason_codes=["mode_switched_to_legacy"],
+            mode="legacy",
+            resolved=True,
+            details={"event": "mode_switch", "from": "v2", "to": "legacy"},
+        )
+    )
+    await session.flush()
+    today_key = datetime.utcnow().date().isoformat()
+    await put_setting(
+        session,
+        "queue_audit_state",
+        json.dumps(
+            {
+                "last_run_at": "2026-01-02T00:00:00Z",
+                "last_result": "violations",
+                "days": {
+                    today_key: {
+                        "runs": 3,
+                        "violations": 2,
+                        "repairs": 1,
+                        "by_code": {
+                            "over_capacity": 2,
+                            "private@example.test": 9,
+                        },
+                    }
+                },
+            }
+        ),
+    )
+
+    payload = await telemetry.build_payload(session)
+    queue = payload["queue"]
+
+    assert set(queue) == QUEUE_KEYS
+    assert set(queue["audit"]) == QUEUE_AUDIT_KEYS
+    assert queue["mode"] in {"v2", "legacy"}
+    assert queue["audit"]["runs"] == 3
+    assert queue["audit"]["violations"] == 2
+    assert queue["audit"]["repairs"] == 1
+    assert set(queue["audit"]["by_code"]) == {"over_capacity"}
+    assert queue["unresolved_incidents"] == 1
+    assert 1 <= len(queue["incidents"]) <= 5
+    structural = 0
+    for incident in queue["incidents"]:
+        assert set(incident) <= QUEUE_INCIDENT_STRUCTURE_KEYS
+        assert set(incident["reason_codes"]) <= set(queue_audit.REASON_CODES)
+        assert "before_snapshot" not in incident
+        if "before" in incident:
+            structural += 1
+            assert {"before", "after"} <= set(incident)
+            for snapshot in (incident["before"], incident["after"]):
+                if snapshot is None:
+                    continue
+                assert set(snapshot) == SNAPSHOT_KEYS
+                assert len(snapshot["campaigns"]) <= 8
+                assert len(snapshot["inboxes"]) <= 8
+                assert len(snapshot["sample"]) <= 5
+                assert set(snapshot["counts"]) <= {"campaigns", "inboxes", "slots", "campaign_leads"}
+    assert structural >= 1, "the incident with a snapshot must carry its bounded structure"
+    structure = next(i["before"] for i in queue["incidents"] if i.get("before"))
+    assert structure["sample"][0]["lead_hash"] == "hash-lead"
+    assert "leaked_count" not in structure["counts"]
+    assert "leaked_slot" not in structure["slots"]
+    assert len(queue["mode_switched"]) == 1
+    assert queue["mode_switched"][0]["from"] == "v2"
+    assert queue["mode_switched"][0]["to"] == "legacy"
+    assert set(queue["mode_switched"][0]) == {"at", "from", "to"}
+
+    serialized = json.dumps(payload, default=str).lower()
+    for private in (
+        "private@example.test",
+        "private message body",
+        "private name",
+        "private campaign",
+        "leaked_email",
+        "leaked_body",
+        "leaked_count",
+        "leaked_slot",
+        "campaign_name",
+        "inbox_email",
+        "lead_email",
+        "lead_name",
+    ):
+        assert private not in serialized
+    assert FORBIDDEN_KEYS.isdisjoint(_collect_keys(payload))
+
+
+@pytest.mark.asyncio
+async def test_failed_jobs_report_exception_class_only(session):
+    """A crash like the 32k rebuild shows up as a class count, never as a message."""
+    session.add(
+        BackgroundJob(
+            kind="recalculate_global",
+            payload={},
+            status="failed",
+            attempts=3,
+            max_attempts=3,
+            last_error=(
+                "InterfaceError: the number of query arguments cannot exceed 32767 "
+                "(lead.email='private@example.test')"
+            ),
+            created_at=datetime.utcnow(),
+            finished_at=datetime.utcnow(),
+        )
+    )
+    session.add(
+        BackgroundJob(
+            kind="recalculate_campaign",
+            payload={},
+            status="failed",
+            attempts=3,
+            max_attempts=3,
+            last_error="no handler for durable job kind 'x'",
+            created_at=datetime.utcnow(),
+            finished_at=datetime.utcnow(),
+        )
+    )
+    await session.flush()
+
+    payload = await telemetry.build_payload(session)
+    errors = payload["errors"]
+
+    assert len(errors) == 1, errors
+    assert errors[0]["type"] == "InterfaceError"
+    assert errors[0]["count"] == 1
+    assert errors[0]["last_seen"].endswith("Z")
+    serialized = json.dumps(payload)
+    assert "private@example.test" not in serialized
+    assert "32767" not in serialized
+    assert "no handler" not in serialized
 
 
 def test_forbidden_key_scanner_catches_nested_fingerprinting_keys():

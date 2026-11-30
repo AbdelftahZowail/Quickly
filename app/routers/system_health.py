@@ -9,24 +9,42 @@ import asyncio
 import json
 import logging
 import re
+import time as _time
 import urllib.error
 import urllib.request
 from collections import defaultdict
 from datetime import datetime
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth import require_admin
 from app.database import get_db
-from app.models import Inbox, GmailAccount, Office365Account, AppSetting, SmtpAccount
+from app.models import (
+    AppSetting,
+    BackgroundJob,
+    GmailAccount,
+    Inbox,
+    Office365Account,
+    QueueIncident,
+    SmtpAccount,
+)
 from app.security import resolve_and_check
 from app.smtp_utils import derive_inbox_health
 
 log = logging.getLogger("quickly.system_health")
 
 router = APIRouter(prefix="/api/system-health", tags=["system-health"])
+
+# The health snapshot probes provider APIs and tracking domains over the
+# network, so a burst of page loads must not repeat those probes.  Fifteen
+# seconds keeps the view live enough while collapsing duplicate requests;
+# ``?refresh=true`` bypasses the cache for an explicit operator check.
+HEALTH_CACHE_TTL_SECONDS = 15.0
+_health_cache: dict[str, object] = {"expires": 0.0, "payload": None}
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +247,10 @@ def _beacon_registration_actual(data: dict | None, inbox_id: int) -> int:
 # ---------------------------------------------------------------------------
 
 @router.get("")
-async def get_system_health(db: AsyncSession = Depends(get_db)):
+async def get_system_health(
+    refresh: bool = False,
+    db: AsyncSession = Depends(get_db),
+):
     """Return a single aggregated health snapshot covering:
     - Google OAuth (credentials configured + per-account token status)
     - Microsoft OAuth (credentials configured + per-account token status)
@@ -238,6 +259,9 @@ async def get_system_health(db: AsyncSession = Depends(get_db)):
     - AI features (enabled + whether key is set)
     - Active flags (test mode)
     """
+    cached = _health_cache["payload"]
+    if not refresh and cached is not None and _time.monotonic() < _health_cache["expires"]:
+        return cached
     from app.app_settings import (
         get_google_oauth_credentials,
         get_office365_oauth_credentials,
@@ -599,7 +623,126 @@ async def get_system_health(db: AsyncSession = Depends(get_db)):
     # ------------------------------------------------------------------
     test_mode = bool(test_mode_val)
 
-    return {
+    from app.telemetry import app_version
+
+    # Durable background-job backlog: queued/running counts, oldest queued age
+    # and active work by kind, so operators can see a stuck recalculation or a
+    # webhook retry storm without querying the table.
+    job_status_rows = (
+        await db.execute(
+            select(BackgroundJob.status, func.count()).group_by(BackgroundJob.status)
+        )
+    ).all()
+    job_counts = {status: int(count) for status, count in job_status_rows}
+    oldest_queued_at = await db.scalar(
+        select(func.min(BackgroundJob.run_at)).where(
+            BackgroundJob.status == "queued"
+        )
+    )
+    active_kind_rows = (
+        await db.execute(
+            select(BackgroundJob.kind, func.count())
+            .where(BackgroundJob.status.in_(("queued", "running")))
+            .group_by(BackgroundJob.kind)
+        )
+    ).all()
+
+    # Connection-pool saturation is the first signal of worker/request overload.
+    try:
+        from app.database import engine as _engine
+
+        _pool = _engine.pool
+
+        def _pool_metric(name):
+            try:
+                return int(getattr(_pool, name)())
+            except Exception:
+                return None
+
+        db_pool = {
+            "size": _pool_metric("size"),
+            "checked_out": _pool_metric("checkedout"),
+            "overflow": _pool_metric("overflow"),
+        }
+    except Exception:
+        db_pool = {}
+
+    from app.queue_audit import read_audit_state
+    from app.queue_mode import get_mode
+
+    audit_state = await read_audit_state(db)
+    unresolved_incidents = int(
+        await db.scalar(
+            select(func.count(QueueIncident.id)).where(
+                QueueIncident.resolved.is_(False)
+            )
+        )
+        or 0
+    )
+    last_incident_row = (
+        await db.execute(
+            select(QueueIncident)
+            .order_by(QueueIncident.created_at.desc(), QueueIncident.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    from app.queue_mode import LEGACY_AVAILABLE as _legacy_available
+
+    repairs = sum(
+        int(row.get("repairs") or 0)
+        for row in (audit_state.get("days") or {}).values()
+        if isinstance(row, dict)
+    )
+
+    from app.app_settings import QUEUE_AUDIT_LEGACY_LATCHED_KEY, get_setting
+    from app.queue_audit import recent_legacy_wins
+
+    legacy_wins = await recent_legacy_wins(db)
+
+    latched = (await get_setting(db, QUEUE_AUDIT_LEGACY_LATCHED_KEY) or "") == "1"
+
+    queue_health = {
+        "mode": await get_mode(db),
+        "latched": latched,
+        "last_audit_at": audit_state.get("last_run_at"),
+        "repairs": repairs,
+        "legacy_wins": legacy_wins,
+        "unresolved_incidents": unresolved_incidents,
+        "last_incident": (
+            {
+                "created_at": (
+                    last_incident_row.created_at.isoformat() + "Z"
+                    if last_incident_row is not None
+                    and last_incident_row.created_at is not None
+                    else None
+                ),
+                "reason_codes": list(last_incident_row.reason_codes or []),
+                "resolved": bool(last_incident_row.resolved),
+            }
+            if last_incident_row is not None
+            else None
+        ),
+        "legacy_available": bool(_legacy_available),
+    }
+
+    payload = {
+        "version": app_version(),
+        "queue": queue_health,
+        "durable_jobs": {
+            "queued": job_counts.get("queued", 0),
+            "running": job_counts.get("running", 0),
+            "backlog": int(job_counts.get("queued", 0)) + int(job_counts.get("running", 0)),
+            "failed": job_counts.get("failed", 0),
+            "completed": job_counts.get("completed", 0),
+            "oldest_queued_at": (
+                oldest_queued_at.isoformat() + "Z" if oldest_queued_at else None
+            ),
+            "active_by_kind": {
+                kind: int(count) for kind, count in active_kind_rows
+            },
+        },
+        "db_pool": db_pool,
         "google_oauth": {
             "configured": google_configured,
             "accounts": google_accounts,
@@ -634,4 +777,60 @@ async def get_system_health(db: AsyncSession = Depends(get_db)):
         "beacon_reconciliation": {
             "repaired_inbox_ids": beacon_repaired_ids,
         },
+    }
+    _health_cache["payload"] = payload
+    _health_cache["expires"] = _time.monotonic() + HEALTH_CACHE_TTL_SECONDS
+    return payload
+
+
+class _QueueModePayload(BaseModel):
+    mode: str
+
+
+@router.post("/queue-mode")
+async def set_queue_mode(
+    payload: _QueueModePayload,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(require_admin),
+):
+    """Switch between the v2 scheduler and the temporary legacy engine."""
+    from app.app_settings import (
+        QUEUE_AUDIT_LATCH_CLEARED_AT_KEY,
+        QUEUE_AUDIT_LEGACY_LATCHED_KEY,
+        put_setting,
+    )
+    from app.queue_audit import record_mode_switch
+    from app.queue_mode import LEGACY_AVAILABLE, MODE_LEGACY, MODE_V2, get_mode, set_mode
+
+    requested = (payload.mode or "").strip().lower()
+    if requested not in (MODE_V2, MODE_LEGACY):
+        raise HTTPException(400, "mode must be 'v2' or 'legacy'")
+    if requested == MODE_LEGACY and not LEGACY_AVAILABLE:
+        raise HTTPException(409, "The previous engine is not available on this install")
+
+    current = await get_mode(db)
+    changed = current != requested
+    if changed:
+        await set_mode(db, requested)
+    if requested == MODE_V2:
+        # An explicit operator choice clears the automatic latch so a fresh run
+        # of trial wins can latch again; an old failed rebuild stops counting.
+        await put_setting(db, QUEUE_AUDIT_LEGACY_LATCHED_KEY, "0")
+        from app import time as time_provider
+
+        await put_setting(
+            db,
+            QUEUE_AUDIT_LATCH_CLEARED_AT_KEY,
+            time_provider.utcnow().isoformat() + "Z",
+        )
+    if changed:
+        await record_mode_switch(db, current, requested, source="api")
+    if changed or requested == MODE_V2:
+        await db.commit()
+        _health_cache.update({"expires": 0.0, "payload": None})
+
+    return {
+        "ok": True,
+        "mode": requested,
+        "legacy_available": bool(LEGACY_AVAILABLE),
     }

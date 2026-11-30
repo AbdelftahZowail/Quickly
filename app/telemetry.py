@@ -9,9 +9,15 @@ The payload is deliberately coarse. It reports install scale only — ``ram_gb``
 (RAM rounded up to whole GB), ``cpu_count``, ``deployment`` (``docker``/``bare``),
 ``os`` family, ``arch`` family, a random per-install id (used just to de-duplicate
 heartbeats), the app version, and aggregate counts (leads/campaigns/inboxes,
-per-day sent/opened/clicked/reply totals, one-time milestones, feature use). It
+per-day sent/opened/clicked/reply totals, one-time milestones, feature use, and
+queue audit counters, the last few incident reason codes, exception-class counts
+for failed background jobs (never messages), and for the latest
+incidents a bounded structural sample: campaign/inbox/slot counts and settings
+with install-salted hashed ids, plus at most five `{lead_hash, campaign_hash,
+sequence_index, inbox_hash, day_offset, position, status, interest}` rows. It
 does not send hostnames, exact OS/kernel or disk details, environment variables,
-IP addresses, or any lead/person content. ``build_payload`` is the single source
+IP addresses, or any lead/person content — no emails, names, subjects, bodies
+or custom data. ``build_payload`` is the single source
 of truth for the wire format; ``tests/test_telemetry.py`` pins the key allowlist.
 
 Disable:
@@ -100,6 +106,8 @@ PAYLOAD_KEYS = frozenset(
         "daily",
         "events",
         "features",
+        "queue",
+        "errors",
     }
 )
 # Only one heartbeat may be in flight per process.  The database sequence is
@@ -251,6 +259,8 @@ async def build_payload(db: AsyncSession) -> dict:
         "daily": await telemetry_rollup.daily_counters(db, days=DAYS_PER_PAYLOAD),
         "events": await telemetry_rollup.activation_events(db),
         "features": await telemetry_rollup.feature_flags(db),
+        "queue": await telemetry_rollup.queue_audit_stats(db),
+        "errors": await telemetry_rollup.error_counts(db),
     }
 
 

@@ -1,6 +1,7 @@
 """Database connection and session."""
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
+import logging
 
 from app.settings_manager import settings
 import os
@@ -25,6 +26,37 @@ elif db_url.startswith("postgresql://"):
 # ``TEST_DATABASE_URL`` is set to a memory URL; production (Postgres) is
 # unaffected.
 engine_kwargs: dict = {"echo": False}
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logging.getLogger("quickly.database").warning(
+            "invalid %s=%r; using default %s", name, raw, default
+        )
+        return default
+
+
+if not db_url.startswith("sqlite"):
+    # Pool bounds are deployment-dependent: a single process serving many
+    # concurrent requests and durable workers needs more than the SQLAlchemy
+    # defaults, while a small instance must not open more connections than the
+    # server allows. Leave the defaults unchanged unless the env says otherwise.
+    engine_kwargs.update(
+        {
+            "pool_size": _int_env("QUICKLY_DB_POOL_SIZE", 5),
+            "max_overflow": _int_env("QUICKLY_DB_MAX_OVERFLOW", 10),
+            "pool_timeout": _int_env("QUICKLY_DB_POOL_TIMEOUT", 30),
+            "pool_recycle": _int_env("QUICKLY_DB_POOL_RECYCLE", 1800),
+            "pool_pre_ping": os.getenv("QUICKLY_DB_POOL_PRE_PING", "").strip().lower()
+            in ("1", "true", "yes"),
+        }
+    )
+
 if db_url.startswith("sqlite"):
     from sqlalchemy.pool import StaticPool
 
@@ -228,6 +260,21 @@ async def _run_migrations(conn) -> None:
         "ALTER TABLE app_user ADD COLUMN IF NOT EXISTS notif_access_token TEXT NULL",
         "ALTER TABLE app_user ADD COLUMN IF NOT EXISTS notif_refresh_token TEXT NULL",
         "ALTER TABLE app_user ADD COLUMN IF NOT EXISTS notif_token_expiry TIMESTAMP WITHOUT TIME ZONE NULL",
+        # 2026-11-26: scale indexes for campaign analytics and the send loop.
+        "CREATE INDEX IF NOT EXISTS ix_email_log_campaign_sent_at ON email_log (campaign_id, sent_at)",
+        "CREATE INDEX IF NOT EXISTS ix_email_open_log_opened ON email_open (email_log_id, opened_at)",
+        "CREATE INDEX IF NOT EXISTS ix_email_click_log_clicked ON email_click (email_log_id, clicked_at)",
+        "CREATE INDEX IF NOT EXISTS ix_lead_reply_campaign_replied ON lead_reply (campaign_id, replied_at)",
+        "CREATE INDEX IF NOT EXISTS ix_campaign_lead_campaign_enrolled ON campaign_lead (campaign_id, enrolled_at)",
+        # 2026-11-26: bounded slot scan orders by (scheduled_date, position_in_day, id);
+        # the two-column index is a strict prefix of this one.
+        "DROP INDEX IF EXISTS ix_queue_slot_scheduled_date_pos",
+        "CREATE INDEX IF NOT EXISTS ix_queue_slot_scheduled_date_pos_id ON queue_slot (scheduled_date, position_in_day, id)",
+        # Durable background jobs are created from app.models.BackgroundJob;
+        # only columns added after the first release need an ALTER here.
+        # Enqueue-while-running coalescing: a state change that lands mid-flight
+        # re-queues the job once after completion instead of being dropped.
+        "ALTER TABLE background_job ADD COLUMN IF NOT EXISTS rerun_requested BOOLEAN NOT NULL DEFAULT FALSE",
     ]
     # custom_email_override table (IF NOT EXISTS — must be a separate stmt
     # because it uses raw SQL, not ALTER TABLE)

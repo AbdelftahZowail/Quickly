@@ -7,12 +7,14 @@ than guessed.
 """
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
+    BackgroundJob,
     APIKey,
     Campaign,
     CampaignLead,
@@ -22,6 +24,7 @@ from app.models import (
     Inbox,
     Lead,
     LeadReply,
+    QueueIncident,
     QueueSlot,
     Sequence,
     SequenceVariant,
@@ -56,7 +59,54 @@ def _iso(value: datetime) -> str:
     return value.isoformat() + "Z"
 
 
+_ERROR_TYPE_RE = re.compile(r"^([A-Z][A-Za-z0-9_.]{0,120}): ")
+
+
+async def error_counts(db: AsyncSession, days: int = 7) -> list[dict]:
+    """Exception-class counts for terminally failed durable jobs.
+
+    Only the class name leaves the machine; messages are dropped because they
+    embed SQL and lead data.
+    """
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
+    rows = (
+        await db.execute(
+            select(
+                BackgroundJob.last_error,
+                BackgroundJob.finished_at,
+                BackgroundJob.updated_at,
+            )
+            .where(
+                BackgroundJob.status == "failed",
+                BackgroundJob.finished_at.is_not(None),
+                BackgroundJob.finished_at >= cutoff,
+            )
+            .order_by(BackgroundJob.finished_at.desc())
+            .limit(2000)
+        )
+    ).all()
+
+    counts: dict[str, dict] = {}
+    for error, finished_at, updated_at in rows:
+        match = _ERROR_TYPE_RE.match((error or "").strip())
+        if match is None:
+            continue
+        name = match.group(1)
+        seen = finished_at or updated_at
+        entry = counts.get(name)
+        if entry is None:
+            counts[name] = {"type": name, "count": 1, "last_seen": _iso(seen)}
+            continue
+        entry["count"] += 1
+        if seen is not None and _iso(seen) > entry["last_seen"]:
+            entry["last_seen"] = _iso(seen)
+
+    return sorted(counts.values(), key=lambda item: -item["count"])[:20]
+
+
 async def heartbeat_stats(db: AsyncSession) -> dict:
+    from app.queue_mode import get_mode
+
     first_user = await _min_dt(db, User.created_at)
     uptime_days = max(0, (datetime.utcnow() - first_user).days) if first_user else 0
     return {
@@ -64,6 +114,16 @@ async def heartbeat_stats(db: AsyncSession) -> dict:
         "campaigns_count": await _count(db, Campaign),
         "inboxes_count": await _count(db, Inbox),
         "uptime_days": uptime_days,
+        "queue_mode": await get_mode(db),
+        "queue_incidents": int(
+            await _scalar(
+                db,
+                select(func.count())
+                .select_from(QueueIncident)
+                .where(QueueIncident.resolved.is_(False)),
+                0,
+            )
+        ),
     }
 
 
@@ -117,7 +177,10 @@ async def daily_counters(db: AsyncSession, days: int = 7) -> list[dict]:
             .where(
                 LeadReply.replied_at >= start,
                 LeadReply.replied_at < end,
-                CampaignLead.interest_status.notin_(_NON_REPLY_INTERESTS),
+                or_(
+                    CampaignLead.interest_status.is_(None),
+                    CampaignLead.interest_status.notin_(_NON_REPLY_INTERESTS),
+                ),
             )
             .group_by(func.date(LeadReply.replied_at))
         )
@@ -231,3 +294,197 @@ async def feature_flags(db: AsyncSession) -> list[dict]:
     add("webhooks", await _exists(db, Webhook))
     add("api_keys", await _exists(db, APIKey))
     return flags
+
+
+SNAPSHOT_CAMPAIGN_LIMIT = 8
+SNAPSHOT_INBOX_LIMIT = 8
+SNAPSHOT_SAMPLE_LIMIT = 5
+SNAPSHOT_INCIDENT_LIMIT = 2
+
+# Whitelisted snapshot fields: an unexpected key can never be forwarded.
+SNAPSHOT_COUNT_FIELDS = ("campaigns", "inboxes", "slots", "campaign_leads")
+SNAPSHOT_CAMPAIGN_FIELDS = (
+    "campaign_hash",
+    "sending_days",
+    "sending_hours_start",
+    "sending_hours_end",
+    "timezone",
+    "priority",
+    "paused",
+    "wait_minutes_between",
+    "custom_sequence_mode",
+    "stop_on_reply",
+    "match_lead_provider",
+    "add_unsubscribe_header",
+    "step_waits",
+    "status_counts",
+    "interest_counts",
+    "sending_paused_count",
+    "inbox_count",
+)
+SNAPSHOT_INBOX_FIELDS = (
+    "inbox_hash",
+    "provider",
+    "paused",
+    "capacity",
+    "effective_capacity_today",
+    "min_gap_minutes",
+    "max_jitter_seconds",
+    "ramp_up_enabled",
+    "ramp_up_start",
+    "ramp_up_step_size",
+    "ramp_up_period_days",
+    "ramp_up_age_days",
+    "used_by_day_bucket",
+)
+
+SNAPSHOT_QUEUE_FIELDS = (
+    "mode",
+    "horizon_days",
+    "audit_truncated",
+    "repair_pending",
+    "global_recalc_age_hours",
+    "durable_backlog",
+    "eligible_enrollments",
+    "lead_providers",
+    "capacity_window",
+    "placed_window",
+    "utilization_pct",
+    "unscheduled_due",
+    "volume_ok",
+)
+SNAPSHOT_SLOT_FIELDS = (
+    "total",
+    "scanned",
+    "by_day_bucket",
+    "by_sequence_index",
+    "duplicates",
+    "missing_next_step",
+)
+SNAPSHOT_SAMPLE_FIELDS = (
+    "lead_hash",
+    "campaign_hash",
+    "sequence_index",
+    "inbox_hash",
+    "day_offset",
+    "position",
+    "status",
+    "interest",
+)
+
+
+def _pick(row, fields) -> dict:
+    return {field: row[field] for field in fields if field in row}
+
+
+def _compact_snapshot(snapshot) -> dict | None:
+    """Bounded structural projection of an incident snapshot.
+
+    Snapshots are hashed at creation (install-salted ids, no emails, names,
+    subjects, bodies or custom data); this keeps only whitelisted fields and
+    truncates the lists for the wire.
+    """
+    if not isinstance(snapshot, dict):
+        return None
+    campaigns = [row for row in (snapshot.get("campaigns") or []) if isinstance(row, dict)]
+    inboxes = [row for row in (snapshot.get("inboxes") or []) if isinstance(row, dict)]
+    sample = [row for row in (snapshot.get("sample") or []) if isinstance(row, dict)]
+    slots = snapshot.get("slots") if isinstance(snapshot.get("slots"), dict) else {}
+    counts = snapshot.get("counts") if isinstance(snapshot.get("counts"), dict) else {}
+    queue = snapshot.get("queue") if isinstance(snapshot.get("queue"), dict) else {}
+    return {
+        "generated_at": snapshot.get("generated_at"),
+        "counts": _pick(counts, SNAPSHOT_COUNT_FIELDS),
+        "campaigns": [_pick(row, SNAPSHOT_CAMPAIGN_FIELDS) for row in campaigns[:SNAPSHOT_CAMPAIGN_LIMIT]],
+        "inboxes": [_pick(row, SNAPSHOT_INBOX_FIELDS) for row in inboxes[:SNAPSHOT_INBOX_LIMIT]],
+        "slots": _pick(slots, SNAPSHOT_SLOT_FIELDS),
+        "queue": _pick(queue, SNAPSHOT_QUEUE_FIELDS),
+        "sample": [_pick(row, SNAPSHOT_SAMPLE_FIELDS) for row in sample[:SNAPSHOT_SAMPLE_LIMIT]],
+    }
+
+
+def _incident_view(incident: QueueIncident, include_structure: bool = False) -> dict:
+    """Telemetry-safe projection: codes, timestamps and a bounded structure sample."""
+    from app.queue_audit import REASON_CODES
+
+    codes = [
+        code
+        for code in (incident.reason_codes or [])
+        if isinstance(code, str) and code in REASON_CODES
+    ][:8]
+    view = {
+        "created_at": _iso(incident.created_at),
+        "severity": incident.severity,
+        "reason_codes": codes,
+        "resolved": bool(incident.resolved),
+        "mode": incident.mode,
+    }
+    if include_structure:
+        view["before"] = _compact_snapshot(incident.before_snapshot)
+        view["after"] = _compact_snapshot(incident.after_snapshot)
+    return view
+
+
+async def queue_audit_stats(db: AsyncSession) -> dict:
+    """Queue mode, audit counters and the last incidents (bounded)."""
+    from app.queue_audit import REASON_CODES, read_audit_state
+    from app.queue_mode import get_mode
+
+    state = await read_audit_state(db)
+    cutoff = (datetime.now(timezone.utc).date() - timedelta(days=6)).isoformat()
+    runs = violations = repairs = 0
+    by_code: dict[str, int] = {}
+    for day, row in state.get("days", {}).items():
+        if day < cutoff:
+            continue
+        runs += int(row.get("runs") or 0)
+        violations += int(row.get("violations") or 0)
+        repairs += int(row.get("repairs") or 0)
+        for code, count in (row.get("by_code") or {}).items():
+            if code in REASON_CODES:
+                by_code[code] = by_code.get(code, 0) + int(count)
+    by_code = {code: by_code[code] for code in sorted(by_code)[:16]}
+
+    unresolved = int(
+        await _scalar(
+            db,
+            select(func.count())
+            .select_from(QueueIncident)
+            .where(QueueIncident.resolved.is_(False)),
+            0,
+        )
+    )
+    recent = (
+        await db.execute(
+            select(QueueIncident)
+            .order_by(QueueIncident.created_at.desc(), QueueIncident.id.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+    mode_switched = [
+        {
+            "at": _iso(incident.created_at),
+            "from": (incident.details or {}).get("from"),
+            "to": (incident.details or {}).get("to"),
+        }
+        for incident in recent
+        if (incident.details or {}).get("event") == "mode_switch"
+    ][:5]
+
+    return {
+        "mode": await get_mode(db),
+        "audit": {
+            "runs": runs,
+            "violations": violations,
+            "repairs": repairs,
+            "last_audit_at": state.get("last_run_at"),
+            "last_result": state.get("last_result"),
+            "by_code": by_code,
+        },
+        "unresolved_incidents": unresolved,
+        "incidents": [
+            _incident_view(incident, include_structure=index < SNAPSHOT_INCIDENT_LIMIT)
+            for index, incident in enumerate(recent[:5])
+        ],
+        "mode_switched": mode_switched,
+    }

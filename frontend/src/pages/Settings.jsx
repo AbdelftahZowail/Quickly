@@ -14,6 +14,7 @@ import { useConfirm } from '../context/ConfirmContext';
 import { useNotify } from '../context/NotificationContext';
 import { useAppMode } from '../context/AppModeContext';
 import { useAuth } from '../context/AuthContext';
+import { useSystemHealth } from '../context/SystemHealthContext';
 import { Button } from '../components/ui/Button';
 import { FileUploadArea } from '../components/ui/FileUploadArea';
 import { Card } from '../components/ui/Card';
@@ -32,6 +33,7 @@ const SETTINGS_TABS = [
 const SECTIONS_BY_TAB = {
   general: [
     { id: 'scheduling', label: 'Scheduling' },
+    { id: 'scheduling-engine', label: 'Scheduling engine' },
     { id: 'appearance', label: 'Appearance' },
     { id: 'account', label: 'Account & Security' },
     { id: 'known-ips', label: 'Known IPs' },
@@ -109,7 +111,24 @@ export default function Settings() {
   const confirm = useConfirm();
   const { isProduction } = useAppMode();
   const { user, logout } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const { rawData: healthData, refresh: refreshHealth } = useSystemHealth();
+  const queue = healthData?.queue;
+  const [engineBusy, setEngineBusy] = useState(false);
   const location = useLocation();
+
+  const switchEngine = async (mode) => {
+    setEngineBusy(true);
+    try {
+      await api.post('/system-health/queue-mode', { mode });
+      refreshHealth();
+      notify({ type: 'success', message: mode === 'legacy' ? 'Switched to the previous engine' : 'Switched to the new engine' });
+    } catch (e) {
+      notify({ type: 'error', message: e.message || 'Could not switch engines' });
+    } finally {
+      setEngineBusy(false);
+    }
+  };
 
   /* ── state ── */
   const [strategy, setStrategy] = useState('priority');
@@ -945,6 +964,33 @@ export default function Settings() {
             </label>
           </div>
         </section>
+
+        {queue && (queue.mode === 'legacy' || queue.legacy_available) && (
+          <section id="settings-scheduling-engine" className="mb-10 scroll-mt-6">
+            <h2 className="text-lg font-semibold mb-3 border-b border-gray-200 dark:border-gray-700 pb-2">Scheduling engine (temporary)</h2>
+            <div className="space-y-3">
+              <div className="text-sm text-gray-600 dark:text-gray-300">
+                Engine: <strong>{queue.mode === 'legacy' ? 'Previous' : 'New'}</strong>
+                <span className="mx-2 text-gray-300">·</span>
+                Repairs run: <strong>{queue.repairs || 0}</strong>
+                <span className="mx-2 text-gray-300">·</span>
+                Legacy trial wins: <strong>{queue.legacy_wins || 0}</strong>
+                <span className="mx-2 text-gray-300">·</span>
+                Unresolved incidents: <strong>{queue.unresolved_incidents || 0}</strong>
+              </div>
+              {isAdmin && (queue.mode === 'legacy' || queue.legacy_available) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={engineBusy}
+                  onClick={() => switchEngine(queue.mode === 'legacy' ? 'v2' : 'legacy')}
+                >
+                  {queue.mode === 'legacy' ? 'Switch to the new engine' : 'Switch to the previous engine'}
+                </Button>
+              )}
+            </div>
+          </section>
+        )}
 
         <section id="settings-appearance" className="mb-10 scroll-mt-6">
           <h2 className="text-lg font-semibold mb-3 border-b border-gray-200 dark:border-gray-700 pb-2">Appearance</h2>

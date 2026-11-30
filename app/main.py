@@ -50,6 +50,8 @@ from app.routers import notices as notices_router
 from app.routers import system_health as system_health_router
 from app.routers import analytics as analytics_router
 from app.jobs import run_send_job, run_slot_scan_job, last_send_job_run, last_send_job_sent_count, run_telemetry_heartbeat_job
+from app.durable_jobs import run_durable_job_worker
+import app.durable_jobs as durable_jobs
 from app.unibox import queue_sync_for_all_inboxes, run_unibox_sync_job
 from app import time as time_provider
 import app.scheduler as scheduler_mod
@@ -142,30 +144,61 @@ async def lifespan(app: FastAPI):
             replace_existing=True,
             max_instances=1,
         )
+        # Durable queue work lives in background_job rows. The interval worker
+        # only claims already-committed jobs, so a restart never loses or
+        # duplicates a recalculation request.
+        schedule.add_job(
+            run_durable_job_worker,
+            "interval",
+            seconds=10,
+            id="durable_jobs",
+            replace_existing=True,
+            max_instances=1,
+        )
+        # Durable queue-invariant audit; app.queue_audit is imported lazily so
+        # scheduling works before that module lands.
+        schedule.add_job(
+            durable_jobs.enqueue_queue_audit_job,
+            "interval",
+            seconds=durable_jobs.queue_audit_interval_seconds(),
+            id="queue_audit",
+            replace_existing=True,
+            max_instances=1,
+        )
+        # Periodic queue-horizon extension; the handler skips/logs when
+        # app.queue_logic.extend_queue_horizon is unavailable.
+        schedule.add_job(
+            durable_jobs.enqueue_queue_horizon_extend_job,
+            "interval",
+            hours=24,
+            id="queue_horizon_extend",
+            replace_existing=True,
+            max_instances=1,
+        )
+
+        # Bounded retention runs once a day as a durable job, so a restart
+        # during the sweep simply re-runs it.
+        from app.retention import enqueue_retention_sweep_job
+
+        schedule.add_job(
+            enqueue_retention_sweep_job,
+            "cron",
+            hour=3,
+            minute=15,
+            id="retention_sweep",
+            replace_existing=True,
+            max_instances=1,
+        )
         schedule.start()
 
         from app.backup_schedule import register_scheduled_backup_from_db
 
         await register_scheduled_backup_from_db(schedule)
 
-        # Perform a global recalculation on startup to ensure the queue reflects
-        # any configuration changes that may have occurred while the server was down.
-        async def kickoff():
-            await asyncio.sleep(1)
-            try:
-                from app.routers.schedule import run_recalculate_all_in_new_session
-
-                await run_recalculate_all_in_new_session()
-            except Exception as e:
-                logging.getLogger("quickly.routes").error(
-                    "startup recalculation failed: %s", e
-                )
-
-        # Track startup tasks so we can cancel them cleanly on shutdown.
-        # Without this, rapid reloads leave open DB transactions which cause
-        # "unexpected EOF on client connection with an open transaction" errors.
+        # Startup does not rebuild the queue: durable jobs queued before the
+        # restart are picked up by the interval worker above, and routine
+        # changes schedule scoped campaign jobs instead of a global rebuild.
         startup_tasks = [
-            asyncio.create_task(kickoff()),
             asyncio.create_task(queue_sync_for_all_inboxes(reason="startup")),
         ]
 
@@ -180,7 +213,11 @@ async def lifespan(app: FastAPI):
                 except (asyncio.CancelledError, Exception):
                     pass
 
-        schedule.shutdown()
+        # A durable recalculation can run far longer than the shutdown grace
+        # period.  Do not wait for it: the row keeps its lease and the next
+        # process reclaims it.  A cancelled rebuild leaves its transaction
+        # uncommitted, so the previous queue stays intact.
+        schedule.shutdown(wait=False)
 
 
 app = FastAPI(title="Quickly", lifespan=lifespan)

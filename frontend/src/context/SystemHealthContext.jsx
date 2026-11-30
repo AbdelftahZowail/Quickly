@@ -1,6 +1,7 @@
-import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { api } from '../api';
 import { useAuth } from './AuthContext';
+import { useVisibleInterval } from '../utils/useVisibleInterval';
 
 const SystemHealthContext = createContext(null);
 
@@ -43,6 +44,7 @@ function buildChecks(d) {
     ai_features: rawAi = [],
     email_verification: evData = null,
     flags,
+    queue = null,
     beacon_reconciliation: beaconReconciliation = null,
   } = d;
   const checks = [];
@@ -460,6 +462,37 @@ function buildChecks(d) {
     detail: flags?.test_mode ? 'Test mode is active' : 'Normal operation',
   });
 
+  /* ── Scheduling engine ─────────────────────────────────────────── */
+  let queueStatus = 'ok';
+  const queueIssues = [];
+  const unresolved = Number(queue?.unresolved_incidents || 0);
+
+  if (queue?.mode === 'legacy') {
+    queueStatus = 'warning';
+    queueIssues.push({
+      level: 'warning',
+      text: 'The previous scheduling engine is active.',
+      action: { label: 'Open Settings', to: '/settings#scheduling-engine' },
+    });
+  } else if (unresolved > 0) {
+    queueStatus = 'warning';
+    queueIssues.push({
+      level: 'warning',
+      text: `${unresolved} scheduling incident${unresolved !== 1 ? 's' : ''} still open.`,
+      action: { label: 'Open Settings', to: '/settings#scheduling-engine' },
+    });
+  }
+
+  checks.push({
+    id: 'queue_audit',
+    label: 'Scheduling engine',
+    icon: 'settings',
+    status: queueStatus,
+    issues: queueIssues,
+    meta: { queue },
+    detail: queue?.mode === 'legacy' ? 'Previous engine' : 'New engine',
+  });
+
   return checks;
 }
 
@@ -482,7 +515,6 @@ export function SystemHealthProvider({ children }) {
   const [fetchError, setFetchError] = useState(null);
   const [muted, setMutedState] = useState(loadMuted);
   const { user } = useAuth();
-  const refreshTimerRef = useRef(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -502,29 +534,11 @@ export function SystemHealthProvider({ children }) {
   useEffect(() => {
     if (!user) return;
     setLastChecked(null);
-  }, [refresh, user]);
-
-  useEffect(() => {
-    if (!user) {
-      if (refreshTimerRef.current) {
-        clearInterval(refreshTimerRef.current);
-        refreshTimerRef.current = null;
-      }
-      return;
-    }
-
     refresh();
-    refreshTimerRef.current = setInterval(() => {
-      refresh();
-    }, AUTO_REFRESH_MS);
-
-    return () => {
-      if (refreshTimerRef.current) {
-        clearInterval(refreshTimerRef.current);
-        refreshTimerRef.current = null;
-      }
-    };
   }, [refresh, user]);
+
+  // Health probes are cheap but not free; a hidden tab does not need them.
+  useVisibleInterval(refresh, AUTO_REFRESH_MS, Boolean(user));
 
   const toggleMute = useCallback((checkId) => {
     setMutedState(prev => {

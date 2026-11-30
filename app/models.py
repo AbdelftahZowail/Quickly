@@ -23,6 +23,7 @@ from sqlalchemy import (
     Index,
 )
 from sqlalchemy.orm import relationship
+from sqlalchemy import text
 from app.time import utcnow as _utcnow
 
 from app.database import Base
@@ -132,6 +133,88 @@ class Inbox(Base):
     smtp_account = relationship("SmtpAccount", back_populates="inbox", uselist=False, cascade="all, delete-orphan")
     smtp_sync_state = relationship("SmtpSyncState", uselist=False, cascade="all, delete-orphan")
     smtp_threads = relationship("SmtpThread", back_populates="inbox", cascade="all, delete-orphan")
+
+
+class BackgroundJob(Base):
+    """Durable background work owned by the database, not the process.
+
+    A row survives restarts; workers claim it with ``FOR UPDATE SKIP LOCKED``
+    and extend ``lease_expires_at`` while running.  ``dedupe_key`` collapses
+    repeated requests while one job is still queued or running.
+    """
+    __tablename__ = "background_job"
+    __table_args__ = (
+        Index(
+            "ix_background_job_ready",
+            "status",
+            "run_at",
+        ),
+        Index("ix_background_job_kind", "kind", "status"),
+        Index(
+            "uq_background_job_active_dedupe",
+            "dedupe_key",
+            unique=True,
+            sqlite_where=text("status IN ('queued', 'running')"),
+            postgresql_where=text("status IN ('queued', 'running')"),
+        ),
+    )
+
+    # SQLite only auto-increments INTEGER PRIMARY KEY (rowid alias); BIGINT does
+    # not.  Use the Postgres BIGSERIAL type in production and an auto-incrementing
+    # INTEGER in SQLite tests via with_variant.
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    kind = Column(String(64), nullable=False)
+    payload = Column(JSON, nullable=False, default=dict)
+    status = Column(String(16), nullable=False, default="queued")
+    dedupe_key = Column(String(255), nullable=True)
+    # Set when a new enqueue arrives while this job is already running; the
+    # runner re-queues the row once after completion instead of dropping the
+    # newer state change.
+    rerun_requested = Column(Boolean, nullable=False, default=False)
+    run_at = Column(DateTime, nullable=False, default=_utcnow)
+    lease_expires_at = Column(DateTime, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=3)
+    last_error = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow, onupdate=_utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+
+
+class QueueIncident(Base):
+    """One detected queue invariant break and the repair attempt for it.
+
+    ``before_snapshot``/``after_snapshot`` hold the structural, hashed audit
+    snapshot (see ``app.queue_audit.build_snapshot``); they never contain lead
+    identities.
+
+    Retention: the audit job prunes rows older than
+    ``queue_audit.INCIDENT_RETENTION_DAYS`` (30) and keeps at most
+    ``queue_audit.INCIDENT_MAX_ROWS`` (500), so the table cannot grow without
+    bound.  Snapshots are capped at sample size when written.
+    """
+    __tablename__ = "queue_incident"
+    __table_args__ = (
+        Index("ix_queue_incident_created_at", "created_at"),
+        Index("ix_queue_incident_resolved_created", "resolved", "created_at"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    created_at = Column(DateTime, nullable=False, default=_utcnow)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow, onupdate=_utcnow)
+    resolved_at = Column(DateTime, nullable=True)
+    severity = Column(String(16), nullable=False, default="warning")
+    reason_codes = Column(JSON, nullable=False, default=list)
+    before_snapshot = Column(JSON, nullable=True)
+    after_snapshot = Column(JSON, nullable=True)
+    mode = Column(String(16), nullable=False, default="v2")
+    resolved = Column(Boolean, nullable=False, default=False)
+    app_version = Column(String(64), nullable=True)
+    details = Column(JSON, nullable=True)
 
 
 class Lead(Base):
@@ -279,6 +362,8 @@ class CampaignLead(Base):
         Index("ix_campaign_lead_campaign_id", "campaign_id"),
         # Composite: inbox-persistence lookup and duplicate-enrollment check
         Index("ix_campaign_lead_lead_campaign", "lead_id", "campaign_id"),
+        # Composite: paginated leads tab orders by enrollment date per campaign
+        Index("ix_campaign_lead_campaign_enrolled", "campaign_id", "enrolled_at"),
     )
     id = Column(Integer, primary_key=True, index=True)
     campaign_id = Column(Integer, ForeignKey("campaign.id"), nullable=False)
@@ -331,7 +416,14 @@ class QueueSlot(Base):
     __table_args__ = (
         UniqueConstraint("campaign_lead_id", "sequence_index", name="uq_campaign_lead_sequence"),
         Index("ix_queue_slot_scheduled_date", "scheduled_date"),
-        Index("ix_queue_slot_scheduled_date_pos", "scheduled_date", "position_in_day"),
+        # Composite: the slot scan reads due rows in send order, bounded by a
+        # LIMIT; id keeps same-second slots deterministic.
+        Index(
+            "ix_queue_slot_scheduled_date_pos_id",
+            "scheduled_date",
+            "position_in_day",
+            "id",
+        ),
         # Composite: send job filters by (inbox_id, scheduled_date) on every tick
         Index("ix_queue_slot_inbox_date", "inbox_id", "scheduled_date"),
     )
@@ -360,6 +452,8 @@ class EmailLog(Base):
         Index("ix_email_log_lead_campaign", "lead_id", "campaign_id"),
         # Single: campaign-level aggregate queries (list_campaigns analytics)
         Index("ix_email_log_campaign", "campaign_id"),
+        # Composite: campaign sent history and per-day analytics
+        Index("ix_email_log_campaign_sent_at", "campaign_id", "sent_at"),
     )
     id = Column(Integer, primary_key=True, index=True)
     lead_id = Column(Integer, ForeignKey("lead.id"), nullable=False)
@@ -434,6 +528,8 @@ class LeadReply(Base):
     __table_args__ = (
         # Composite: stop_on_reply check runs inside the per-slot send loop
         Index("ix_lead_reply_lead_campaign", "lead_id", "campaign_id"),
+        # Composite: campaign reply counts and daily reply analytics
+        Index("ix_lead_reply_campaign_replied", "campaign_id", "replied_at"),
     )
     id = Column(Integer, primary_key=True, index=True)
     lead_id = Column(Integer, ForeignKey("lead.id"), nullable=False)
@@ -445,6 +541,7 @@ class LeadReply(Base):
 
 class EmailOpen(Base):
     __tablename__ = "email_open"
+    __table_args__ = (Index("ix_email_open_log_opened", "email_log_id", "opened_at"),)
     id = Column(Integer, primary_key=True, index=True)
     # cascade at the database level too so that orphan rows are removed even
     # if someone issues a DELETE directly via SQL.  SQLite ignores ondelete
@@ -461,6 +558,7 @@ class EmailOpen(Base):
 
 class EmailClick(Base):
     __tablename__ = "email_click"
+    __table_args__ = (Index("ix_email_click_log_clicked", "email_log_id", "clicked_at"),)
     id = Column(Integer, primary_key=True, index=True)
     email_log_id = Column(
         Integer,
