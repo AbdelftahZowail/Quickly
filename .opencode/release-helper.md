@@ -17,7 +17,7 @@ against the actual repo state (`git log`, `git tag --sort=-v:refname | head`,
 > Lives at `.opencode/release-helper.md` on purpose: the **super-vibe** ship
 > skill looks for exactly this path.
 
-- **Last released version:** `v2.7.0` (tag `v2.7.0`)
+- **Last released version:** `v2.8.0` (tag `v2.8.0`)
 - **Version source of truth:** the **git tag** — there is no version file. The
   tag is passed to the image build as `QUICKLY_VERSION` (build arg) and the app
   strips the leading `v` for the wire format; a source/dev build reports
@@ -143,6 +143,12 @@ Release is the source of truth.
   existed and nothing triggered), but avoid it.
 - **Hidden assets get renamed.** `ncipollo/release-action` uploads `.env.example`
   as `default.env.example`.
+- **`n8n-node/dist` is gitignored but tracked.** `git add n8n-node/dist` refuses
+  the path; stage the tracked file with `git add -f n8n-node/dist/<file>` after
+  `npm run build` in `n8n-node`.
+- **The hub caches the version feed for 900 s** (`HUB_RELEASES_CACHE_SECONDS`).
+  Restart `quickly-hub-hub-1` after publishing to surface the new version in the
+  in-app notice without waiting.
 - **The telemetry key is baked into the public image by design** (`Dockerfile`
   `ENV QUICKLY_TELEMETRY_KEY`), so `docker`'s `SecretsUsedInArgOrEnv` build
   warnings (`Dockerfile#59`, `#60`) are expected — it is a low-privilege
@@ -150,6 +156,24 @@ Release is the source of truth.
 
 ## Releases
 
+- **v2.8.0** (2026-11-30) — queue hardening and fail-safe release. Atomic
+  chunked rebuild (never empties the queue, past the 32,767 bind-param limit;
+  verified at 120,000 enrollments), 45-day rolling horizon with a daily
+  extension job, rule 6 start-day fix (only the next unsent step decides the
+  day), reply-scoped repair, queue audit with a scored classic trial and a
+  win-based latch, Settings engine switch, `queue`/`errors` telemetry blocks,
+  analytics rewrite, paginated campaigns/schedule/campaign-queue, async CSV
+  import API, durable webhooks, retention defaults (365/90/30), backup/restore
+  hardening. Breaking: campaigns and campaign-queue envelopes, lean
+  `/leads` and `/leads/page` items, bulk explicit-id caps, `analytics/daily`
+  requires `campaign_id`, schedule limits 200/1000, MCP `list_leads` envelope.
+  Gates: targeted 122, full suite 947/34/5 (the five confirmed on a pristine
+  v2.7.0 export), frontend build, boot smoke PASS. Independent verification ran
+  four passes; the last blocked on two n8n/doc details (getQueue truncation,
+  bulk-selection cap wording), fixed and self-checked (tsc outDir diff,
+  targeted suites) on the releaser's cost call. Tag push triggered the release
+  workflow as documented; the duplicate push run was cancelled and the dispatch
+  run published the draft with What's New.
 - **v2.7.0** (2026-11-23) — security and setup release. Printed one-time setup
   code gates the first admin (password, Google, Microsoft) and pre-setup restore;
   the login page shows only the code field until verified. Email-or-username
