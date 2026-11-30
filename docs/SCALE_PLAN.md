@@ -1,6 +1,6 @@
 # Large-setup scaling plan
 
-**Status:** Phases 0–9 implemented. Remaining gaps are listed under [Still open](#still-open): async-import browser progress, 100K+ `EXPLAIN` review, provider-message retention/SSE coalescing, normalized-email uniqueness and persisted export artifacts. Round 2 (queue fail-safe, rolling horizon, latch) is implemented and verified; see [Round-2 queue fail-safe](#round-2-queue-fail-safe--implemented-and-verified) and [QUEUE_FAILSAFE.md](QUEUE_FAILSAFE.md). All work is uncommitted; the recorded gates are green apart from the five documented baseline failures.
+**Status:** Phases 0–9 implemented. Remaining gaps are listed under [Still open](#still-open): async-import browser progress, 100K+ `EXPLAIN` review, provider-message retention/SSE coalescing, normalized-email uniqueness and persisted export artifacts. Round 2 (queue fail-safe, rolling horizon, latch) is implemented and verified; see [Round-2 queue fail-safe](#round-2-queue-fail-safe--implemented-and-verified) and [QUEUE_FAILSAFE.md](QUEUE_FAILSAFE.md). The recorded gates are green apart from the five documented baseline failures.
 **Goal:** make Quickly reliable for hundreds of thousands of leads, emails and campaigns without changing scheduling decisions or requiring Kafka/Kubernetes.
 **Verification companion:** [SCALE_VERIFICATION.md](SCALE_VERIFICATION.md).
 
@@ -222,7 +222,6 @@ Delivered:
 - Import preview (`confirm_only`) streams the upload and returns counts plus the `invalid_format` email list. That list is not capped, so a preview of a file with many malformed rows still grows with the input; only the full import caps `duplicate_leads` at 100.
 - Global and campaign CSV exports stream keyset batches instead of building the whole file in memory (campaign headers come from `_CAMPAIGN_LEADS_CSV_BUILTIN`).
 - Provider detection caches per domain (bounded 4096 entries), so a shared domain is resolved once per process.
-- `verify_batch` chunks its task list instead of creating one task per email.
 - `duplicate_leads` in the import response is capped at 100; `already_enrolled` carries the full count.
 
 - **Durable, resumable import.** `POST /api/campaigns/{id}/leads/import/async` stages the upload under `QUICKLY_IMPORT_STAGING_DIR` and enqueues a `csv_import` durable job. The shared processor in `app/csv_import.py` commits each batch and writes the job's `row_offset` (plus cumulative counts) in the same transaction, so a crash resumes at the last committed batch. `GET /api/campaigns/{id}/leads/import/{job_id}` reports status, offset and counts. `QUICKLY_IMPORT_BATCH` tunes the batch size. Replayed rows are safe because lead lookup and per-campaign enrollment are checked before insert; `tests/test_csv_import_durable.py` covers completion, resume from a prefix, replay from offset 0, and the queue/status endpoints.

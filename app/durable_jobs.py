@@ -588,7 +588,7 @@ async def _handle_queue_horizon_extend(
 
 
 def queue_audit_interval_seconds() -> int:
-    """Audit cadence from app.queue_audit.AUDIT_INTERVAL_SECONDS (lazy; default 600)."""
+    """Audit cadence from app.queue_audit.AUDIT_INTERVAL_SECONDS (lazy; default 43200)."""
     try:
         from app.queue_audit import AUDIT_INTERVAL_SECONDS
 

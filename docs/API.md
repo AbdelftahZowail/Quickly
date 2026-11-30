@@ -574,7 +574,7 @@ Download leads as **CSV** (`text/csv`). Uses the **same filters** as `GET /api/l
 
 #### `POST /api/leads/bulk-delete`
 
-Delete many leads in one request. Removes each lead's enrollments, queue slots, email logs, replies, notifications and unsubscribe tokens, then runs a **single** full queue recalculation if any lead was deleted. Explicit `lead_ids` are capped at 5,000; use `all_selected` with `filters`/`excluded_ids` for a larger selection.
+Delete many leads in one request. Removes each lead's enrollments, queue slots, email logs, replies, notifications and unsubscribe tokens, then runs a **single** full queue recalculation if any lead was deleted. Explicit `lead_ids` are capped at 5,000; use `POST /api/leads/bulk-delete-selection` for a larger selection.
 
 **Body:**
 

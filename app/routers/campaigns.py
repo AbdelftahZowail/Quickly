@@ -1478,7 +1478,7 @@ async def patch_campaign_lead(
         cl.sending_paused = payload.sending_paused
 
     await db.flush()
-    # Scoped recalculation: schedule must mirror what the send job will deliver.
+    # Schedule must mirror what the send job will deliver.
     await db.commit()
     from app.routers.schedule import enqueue_global_recalculate
 

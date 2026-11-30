@@ -77,7 +77,7 @@ async function runAccount(ctx, i, credentials, operation) {
     throw new Error(`Unknown account operation: ${operation}`);
 }
 async function runCampaign(ctx, i, credentials, operation) {
-    var _a, _b;
+    var _a, _b, _c;
     const cid = (0, rlUtils_1.getRl)(ctx, i, 'campaignId');
     switch (operation) {
         case 'getAll': {
@@ -178,11 +178,13 @@ async function runCampaign(ctx, i, credentials, operation) {
                 method: 'GET',
                 path: '/api/campaigns/has-leads',
             }));
-        case 'getQueue':
-            return (await transport_1.quicklyRequest.call(ctx, credentials, {
+        case 'getQueue': {
+            const res = (await transport_1.quicklyRequest.call(ctx, credentials, {
                 method: 'GET',
-                path: `/api/campaigns/${cid}/queue`,
+                path: `/api/campaigns/${cid}/queue?page_size=200`,
             }));
+            return ((_c = res.items) !== null && _c !== void 0 ? _c : res);
+        }
         case 'getSent':
             return (await transport_1.quicklyRequest.call(ctx, credentials, {
                 method: 'GET',

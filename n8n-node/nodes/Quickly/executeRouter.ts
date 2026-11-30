@@ -185,11 +185,13 @@ async function runCampaign(
         method: 'GET',
         path: '/api/campaigns/has-leads',
       })) as IDataObject;
-    case 'getQueue':
-      return (await quicklyRequest.call(ctx, credentials, {
+    case 'getQueue': {
+      const res = (await quicklyRequest.call(ctx, credentials, {
         method: 'GET',
-        path: `/api/campaigns/${cid}/queue`,
+        path: `/api/campaigns/${cid}/queue?page_size=200`,
       })) as IDataObject;
+      return (res.items ?? res) as IDataObject;
+    }
     case 'getSent':
       return (await quicklyRequest.call(ctx, credentials, {
         method: 'GET',
