@@ -1,0 +1,31 @@
+name: Retag image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Existing image reference to copy"
+        required: true
+        type: string
+      target:
+        description: "Image reference to create"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  retag:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Copy manifest
+        env:
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ inputs.target }}
+        run: docker buildx imagetools create -t "$TARGET" "$SOURCE"
