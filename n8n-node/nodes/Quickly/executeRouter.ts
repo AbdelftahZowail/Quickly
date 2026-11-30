@@ -101,11 +101,17 @@ async function runCampaign(
   const cid = getRl(ctx, i, 'campaignId');
   switch (operation) {
     case 'getAll': {
-      const page = (await quicklyRequest.call(ctx, credentials, {
-        method: 'GET',
-        path: '/api/campaigns?page_size=200',
-      })) as IDataObject;
-      return (page.items ?? page) as IDataObject;
+      const items: IDataObject[] = [];
+      for (let page = 1; ; page += 1) {
+        const res = (await quicklyRequest.call(ctx, credentials, {
+          method: 'GET',
+          path: `/api/campaigns?page=${page}&page_size=200`,
+        })) as IDataObject;
+        const batch = (res.items ?? []) as IDataObject[];
+        items.push(...batch);
+        if (batch.length === 0 || items.length >= Number(res.total ?? items.length)) break;
+      }
+      return items as unknown as IDataObject;
     }
     case 'get':
       return (await quicklyRequest.call(ctx, credentials, {

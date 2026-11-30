@@ -77,13 +77,23 @@ async function runAccount(ctx, i, credentials, operation) {
     throw new Error(`Unknown account operation: ${operation}`);
 }
 async function runCampaign(ctx, i, credentials, operation) {
+    var _a, _b;
     const cid = (0, rlUtils_1.getRl)(ctx, i, 'campaignId');
     switch (operation) {
-        case 'getAll':
-            return (await transport_1.quicklyRequest.call(ctx, credentials, {
-                method: 'GET',
-                path: '/api/campaigns',
-            }));
+        case 'getAll': {
+            const items = [];
+            for (let page = 1;; page += 1) {
+                const res = (await transport_1.quicklyRequest.call(ctx, credentials, {
+                    method: 'GET',
+                    path: `/api/campaigns?page=${page}&page_size=200`,
+                }));
+                const batch = ((_a = res.items) !== null && _a !== void 0 ? _a : []);
+                items.push(...batch);
+                if (batch.length === 0 || items.length >= Number((_b = res.total) !== null && _b !== void 0 ? _b : items.length))
+                    break;
+            }
+            return items;
+        }
         case 'get':
             return (await transport_1.quicklyRequest.call(ctx, credentials, {
                 method: 'GET',
@@ -865,6 +875,44 @@ async function runWebhook(ctx, i, credentials, operation) {
     }
 }
 async function runNotification(ctx, i, credentials, operation) {
+    if (operation === 'list') {
+        const qs = {};
+        const unreadOnly = ctx.getNodeParameter('unreadOnly', i, false);
+        if (unreadOnly)
+            qs.unread_only = 'true';
+        qs.limit = String(ctx.getNodeParameter('limit', i, 50));
+        return (await transport_1.quicklyRequest.call(ctx, credentials, {
+            method: 'GET',
+            path: '/api/notifications',
+            qs,
+        }));
+    }
+    if (operation === 'markRead') {
+        const id = ctx.getNodeParameter('notificationId', i, 0);
+        return (await transport_1.quicklyRequest.call(ctx, credentials, {
+            method: 'PATCH',
+            path: `/api/notifications/${id}/read`,
+        }));
+    }
+    if (operation === 'markAllRead') {
+        return (await transport_1.quicklyRequest.call(ctx, credentials, {
+            method: 'POST',
+            path: '/api/notifications/read-all',
+        }));
+    }
+    if (operation === 'delete') {
+        const id = ctx.getNodeParameter('notificationId', i, 0);
+        return (await transport_1.quicklyRequest.call(ctx, credentials, {
+            method: 'DELETE',
+            path: `/api/notifications/${id}`,
+        }));
+    }
+    if (operation === 'unreadCount') {
+        return (await transport_1.quicklyRequest.call(ctx, credentials, {
+            method: 'GET',
+            path: '/api/notifications/unread-count',
+        }));
+    }
     if (operation === 'getConfig') {
         return (await transport_1.quicklyRequest.call(ctx, credentials, {
             method: 'GET',

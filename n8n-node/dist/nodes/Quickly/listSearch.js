@@ -44,16 +44,16 @@ async function searchCampaigns(filter) {
     try {
         const rows = (await transport_1.quicklyRequest.call(this, credentials, {
             method: 'GET',
-            path: '/api/campaigns',
+            path: '/api/campaigns/options?limit=1000',
         }));
         if (!Array.isArray(rows))
             return { results: [] };
         const results = rows.slice(0, 500).map((c) => {
-            var _a, _b, _c, _d, _e;
+            var _a;
             return ({
                 name: `${String((_a = c.name) !== null && _a !== void 0 ? _a : '')} (#${c.id})`,
                 value: String(c.id),
-                description: `Leads: ${(_c = (_b = c.stats) === null || _b === void 0 ? void 0 : _b.total_leads) !== null && _c !== void 0 ? _c : '—'} · Sent: ${(_e = (_d = c.stats) === null || _d === void 0 ? void 0 : _d.emails_sent) !== null && _e !== void 0 ? _e : '—'}`,
+                description: c.paused ? 'Paused' : 'Active',
             });
         });
         return { results: applyFilter(results, filter) };

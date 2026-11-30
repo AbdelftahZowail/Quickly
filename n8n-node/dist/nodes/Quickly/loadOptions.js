@@ -31,7 +31,7 @@ async function getCampaigns() {
     try {
         const rows = (await transport_1.quicklyRequest.call(this, credentials, {
             method: 'GET',
-            path: '/api/campaigns',
+            path: '/api/campaigns/options?limit=1000',
         }));
         if (!Array.isArray(rows)) {
             return [{ name: '— Invalid response —', value: '' }];
