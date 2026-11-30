@@ -78,16 +78,17 @@ async def list_leads(
     status: str = "",
     bad_only: bool = False,
     interest: str = "",
-    page: int = 1,
-    page_size: int = 100,
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> str:
-    """One page of leads with optional filters; filters stack with AND."""
+    """Leads with optional filters; filters stack with AND.
+
+    Without ``page``/``page_size``: every matching lead, as in 2.7. With
+    either: one page of lean rows from ``/api/leads/page``.
+    """
     headers = _outbound_headers(ctx)
     headers["Content-Type"] = "application/json"
-    params: dict[str, str] = {
-        "page": str(max(1, page)),
-        "page_size": str(max(1, min(500, page_size))),
-    }
+    params: dict[str, str] = {}
     if q.strip():
         params["q"] = q.strip()
     if status.strip():
@@ -96,10 +97,20 @@ async def list_leads(
         params["bad_only"] = "true"
     if interest.strip():
         params["interest"] = interest.strip()
+    if page is None and page_size is None:
+        url = f"{_api_base()}/api/leads"
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            r = await client.get(url, headers=headers, params=params)
+        return _json_response(r)
+    params["page"] = str(max(1, page or 1))
+    params["page_size"] = str(max(1, min(500, page_size or 100)))
     url = f"{_api_base()}/api/leads/page"
     async with httpx.AsyncClient(timeout=120.0) as client:
         r = await client.get(url, headers=headers, params=params)
-    return _json_response(r)
+    if r.is_error:
+        return _json_response(r)
+    data = r.json()
+    return json.dumps(data.get("items", []), indent=2, default=str)
 
 
 @leads_mcp.tool()

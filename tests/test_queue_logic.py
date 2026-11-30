@@ -1620,7 +1620,7 @@ class TestCampaignStats:
         session.add(LeadReply(lead_id=lead1.id, campaign_id=camp.id))
         await session.flush()
 
-        res_list = await list_campaigns(db=session)
+        res_list = await list_campaigns(db=session, page=1)
         assert res_list["total"] == 1
         assert len(res_list["items"]) == 1
         stats = res_list["items"][0].stats
@@ -1677,7 +1677,7 @@ class TestCampaignStats:
         await session.flush()
 
         # ensure stats before reply show one scheduled email
-        before = (await list_campaigns(db=session))["items"][0].stats
+        before = (await list_campaigns(db=session, page=1))["items"][0].stats
         assert before.emails_sent == 1
         assert before.scheduled == 1
 
@@ -1686,7 +1686,7 @@ class TestCampaignStats:
         await session.execute(delete(QueueSlot).where(QueueSlot.campaign_lead_id == cl_id))
         await session.flush()
 
-        after_list = (await list_campaigns(db=session))["items"][0].stats
+        after_list = (await list_campaigns(db=session, page=1))["items"][0].stats
         assert after_list.emails_sent == 1
         assert after_list.scheduled == 0
         # lead should no longer be counted as "active"

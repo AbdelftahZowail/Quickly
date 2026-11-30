@@ -413,7 +413,7 @@ async def _assign_variants_to_slots(db: AsyncSession) -> None:
 @router.get("/sent")
 async def global_sent(
     days_back: int = Query(30, ge=0, le=3650),
-    limit: int = Query(200, ge=1, le=1000),
+    limit: int = Query(1000, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     include_body: bool = Query(False),
     include_events: bool = Query(False),
@@ -502,7 +502,7 @@ async def global_sent(
 @router.get("/scheduled")
 async def global_scheduled(
     days_ahead: int = Query(30, ge=0, le=3650),
-    limit: int = Query(200, ge=1, le=1000),
+    limit: int = Query(1000, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     include_body: bool = Query(False),
     campaign_id: int | None = Query(None),

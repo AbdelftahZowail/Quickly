@@ -3,7 +3,6 @@ import pytest
 from fastapi import BackgroundTasks
 
 from app.routers.leads import (
-    MAX_SELECTION_IDS,
     bulk_delete_leads_selection,
     bulk_update_lead_status,
     list_leads,
@@ -95,13 +94,3 @@ async def test_bulk_delete_selection_excludes_ids(session):
     assert remaining == ["keep@test.com"]
 
 
-@pytest.mark.asyncio
-async def test_explicit_selection_is_capped(session):
-    from fastapi import HTTPException
-
-    from app.routers.leads import _selection_subquery
-
-    too_many = LeadSelectionRequest(lead_ids=list(range(1, MAX_SELECTION_IDS + 2)))
-    with pytest.raises(HTTPException) as exc:
-        _selection_subquery(too_many)
-    assert exc.value.status_code == 400

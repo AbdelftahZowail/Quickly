@@ -5,6 +5,7 @@ import io
 import json
 import logging
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -569,9 +570,10 @@ async def _finalize_lead_recovery(
 MAX_UNPAGED_LEADS = 1000
 
 
-@router.get("", response_model=list[LeadListItem])
+@router.get("", response_model=None)
 async def list_leads(
-    limit: int = Query(500, ge=1, le=MAX_UNPAGED_LEADS),
+    limit: int | None = None,
+    fields: Literal["full", "lean"] = "full",
     status: str | None = Query(None),
     bad_only: bool = Query(
         False,
@@ -584,21 +586,42 @@ async def list_leads(
     q: str | None = Query(None, description="Search email or name (substring)"),
     db: AsyncSession = Depends(get_db),
 ):
+    """Leads matching the filters.
+
+    Default (``fields=full``, no ``limit``): every lead as a 2.7 ``LeadResponse``
+    with ``custom_data`` and interactions. ``fields=lean`` or an explicit
+    ``limit``: bounded list rows without those fields.
+    """
     intr = _optional_interest_for_stmt(interest)
-    stmt = _build_leads_stmt(q=q, status=status, bad_only=bad_only, interest=intr).limit(limit)
+    stmt = _build_leads_stmt(q=q, status=status, bad_only=bad_only, interest=intr)
+    lean = fields == "lean" or limit is not None
+    if lean:
+        stmt = stmt.limit(MAX_UNPAGED_LEADS if limit is None else min(max(1, limit), MAX_UNPAGED_LEADS))
     result = await db.execute(stmt)
     leads = result.scalars().all()
     ids = [x.id for x in leads]
     opened, clicked, replied = await _engagement_pair_sets(db, ids)
     pairs: set[tuple[int, int]] = {(x.id, cl.campaign_id) for x in leads for cl in x.campaign_leads}
     inbox_by_pair = await from_inbox_email_by_lead_campaign(db, pairs)
+    if lean:
+        return [
+            _lead_to_list_item(x, opened, clicked, replied, inbox_by_pair=inbox_by_pair)
+            for x in leads
+        ]
+    interactions_map = await _fetch_lead_interactions_batch(db, ids) if ids else {}
     return [
-        _lead_to_list_item(x, opened, clicked, replied, inbox_by_pair=inbox_by_pair)
+        _lead_to_response(
+            x,
+            opened,
+            clicked,
+            replied,
+            interactions=interactions_map.get(x.id, []),
+            inbox_by_pair=inbox_by_pair,
+        )
         for x in leads
     ]
 
 
-MAX_SELECTION_IDS = 5000
 
 
 def _selection_subquery(body: LeadSelectionRequest):
@@ -617,13 +640,6 @@ def _selection_subquery(body: LeadSelectionRequest):
             stmt = stmt.where(~Lead.id.in_(body.excluded_ids))
         return stmt
 
-    ids = list(dict.fromkeys(body.lead_ids))
-    if len(ids) > MAX_SELECTION_IDS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"select at most {MAX_SELECTION_IDS} leads per request; use all_selected with filters",
-        )
-    return select(Lead.id).where(Lead.id.in_(ids))
 
 
 DELETE_BATCH = 1000
@@ -639,11 +655,6 @@ async def _iter_selected_lead_batches(db: AsyncSession, body: LeadSelectionReque
     """
     if not body.all_selected:
         ids = list(dict.fromkeys(body.lead_ids))
-        if len(ids) > MAX_SELECTION_IDS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"select at most {MAX_SELECTION_IDS} leads per request",
-            )
         for start in range(0, len(ids), DELETE_BATCH):
             yield ids[start : start + DELETE_BATCH]
         return
@@ -887,11 +898,6 @@ async def bulk_delete_leads(
     if not body.lead_ids:
         return {"ok": True, "deleted": 0}
     ids = list(dict.fromkeys(body.lead_ids))
-    if len(ids) > MAX_SELECTION_IDS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"select at most {MAX_SELECTION_IDS} leads per request",
-        )
     deleted = 0
     for start in range(0, len(ids), DELETE_BATCH):
         deleted += await _delete_lead_batch(db, ids[start : start + DELETE_BATCH])
@@ -911,24 +917,38 @@ async def bulk_update_lead_status(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    selected = _selection_subquery(
-        LeadSelectionRequest(
-            all_selected=body.all_selected,
-            lead_ids=body.lead_ids,
-            excluded_ids=body.excluded_ids,
-            filters=body.filters,
-        )
-    )
     target = normalize_enrollment_status(body.enrollment_status)
-    result = await db.execute(
-        update(CampaignLead)
-        .where(
-            CampaignLead.lead_id.in_(selected),
-            CampaignLead.enrollment_status != target,
+    updated = 0
+    if body.all_selected:
+        selected = _selection_subquery(
+            LeadSelectionRequest(
+                all_selected=True,
+                excluded_ids=body.excluded_ids,
+                filters=body.filters,
+            )
         )
-        .values(enrollment_status=target)
-    )
-    updated = result.rowcount or 0
+        result = await db.execute(
+            update(CampaignLead)
+            .where(
+                CampaignLead.lead_id.in_(selected),
+                CampaignLead.enrollment_status != target,
+            )
+            .values(enrollment_status=target)
+        )
+        updated = result.rowcount or 0
+    else:
+        ids = list(dict.fromkeys(body.lead_ids))
+        for start in range(0, len(ids), DELETE_BATCH):
+            chunk = ids[start : start + DELETE_BATCH]
+            result = await db.execute(
+                update(CampaignLead)
+                .where(
+                    CampaignLead.lead_id.in_(chunk),
+                    CampaignLead.enrollment_status != target,
+                )
+                .values(enrollment_status=target)
+            )
+            updated += result.rowcount or 0
     if updated:
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate

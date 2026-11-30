@@ -172,15 +172,13 @@ async def daily_analytics(
     campaign_id: Annotated[Optional[List[int]], Query()] = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Per-day rows for explicitly selected campaigns.
+    """Per-day rows split by campaign.
 
-    A campaign breakdown is only meaningful with a selection; without one the
-    payload is days × campaigns. Use ``/summary`` for the global chart.
+    With ``campaign_id``: rows for those campaigns. Without: every campaign
+    with activity in the range, as in 2.7. Use ``/summary`` for a per-day
+    global total.
     """
     start, end = _range_bounds(start_date, end_date)
-    if not campaign_id:
-        raise HTTPException(status_code=400, detail="campaign_id is required; use /summary for global totals")
-    campaign_id = _bounded_campaign_filter(campaign_id)
     return await _daily_rows(db, start, end, campaign_id)
 
 

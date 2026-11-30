@@ -279,22 +279,39 @@ _CAMPAIGN_SORTS = {
 }
 
 
-@router.get("")
+@router.get("", response_model=None)
 async def list_campaigns(
-    page: Annotated[int, Query(ge=1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
+    page: int | None = None,
+    page_size: int | None = None,
     search: Annotated[str | None, Query(max_length=200)] = None,
     sort: Annotated[Literal["priority", "name", "created"], Query()] = "priority",
     db: AsyncSession = Depends(get_db),
 ):
-    """One page of campaigns with the same stats the list view shows.
+    """Campaigns with the same stats the list view shows.
 
-    Payload and query count depend on ``page_size``, not on the campaign count.
+    Without ``page``/``page_size``: a plain list in priority order, as in 2.7.
+    With either: ``{items, total, page, page_size}``, where ``sort`` and
+    ``page_size`` bound the payload and query count.
     """
     filters = []
     if search and search.strip():
         filters.append(Campaign.name.ilike(name_search_pattern(search), escape="\\"))
 
+    if page is None and page_size is None:
+        result = await db.execute(
+            select(Campaign).where(*filters).order_by(Campaign.priority, Campaign.id)
+        )
+        campaigns = list(result.scalars().all())
+        campaign_ids = [c.id for c in campaigns]
+        inbox_map = await _get_inbox_ids_for_campaigns(db, campaign_ids)
+        stats_map = await _campaign_stats_for(db, campaign_ids)
+        return [
+            _campaign_to_response(c, inbox_map.get(c.id, []), stats_map.get(c.id))
+            for c in campaigns
+        ]
+
+    page = max(1, page or 1)
+    page_size = min(max(1, page_size or 50), 200)
     total = await db.scalar(
         select(func.count()).select_from(Campaign).where(*filters)
     )
@@ -2058,19 +2075,58 @@ async def send_test_email(
     return {"ok": True, "message_id": result.message_id}
 
 
-@router.get("/{campaign_id}/queue")
+def _queue_row(slot: QueueSlot, lead: Lead, inbox: Inbox, tz: str | None) -> dict:
+    return {
+        "slot_id": slot.id,
+        "scheduled_date": slot.scheduled_date.isoformat() + "Z",
+        "position_in_day": slot.position_in_day,
+        "sequence_index": slot.sequence_index,
+        "inbox_id": slot.inbox_id,
+        "inbox_email": inbox.email,
+        "lead_email": lead.email,
+        "lead_name": lead.name,
+        "campaign_timezone": tz or "UTC",
+    }
+
+
+@router.get("/{campaign_id}/queue", response_model=None)
 async def list_queue(
     campaign_id: int,
-    page: int = Query(1, ge=1),
-    page_size: int = Query(100, ge=1, le=500),
+    page: int | None = None,
+    page_size: int | None = None,
     lead_email: str = Query("", max_length=255),
     db: AsyncSession = Depends(get_db),
 ):
-    """One page of queue slots for this campaign, oldest first."""
+    """Queue slots for this campaign, oldest first.
+
+    Without ``page``/``page_size``: a plain list, as in 2.7. With either:
+    ``{items, total, page, page_size, has_more}``.
+    """
     filters = [CampaignLead.campaign_id == campaign_id]
     if lead_email.strip():
         filters.append(Lead.email == lead_email.strip())
 
+    base = (
+        select(QueueSlot, Lead, Inbox)
+        .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
+        .join(Lead, CampaignLead.lead_id == Lead.id)
+        .join(Inbox, QueueSlot.inbox_id == Inbox.id)
+        .where(*filters)
+    )
+
+    if page is None and page_size is None:
+        result = await db.execute(
+            base.order_by(QueueSlot.scheduled_date, QueueSlot.position_in_day)
+        )
+        rows = result.all()
+        campaign = (
+            await db.execute(select(Campaign).where(Campaign.id == campaign_id))
+        ).scalar_one_or_none()
+        tz = campaign.timezone if campaign else None
+        return [_queue_row(slot, lead, inbox, tz) for slot, lead, inbox in rows]
+
+    page = max(1, page or 1)
+    page_size = min(max(1, page_size or 100), 500)
     count_stmt = select(func.count(QueueSlot.id)).join(
         CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id
     )
@@ -2079,12 +2135,7 @@ async def list_queue(
     total = (await db.execute(count_stmt.where(*filters))).scalar() or 0
 
     result = await db.execute(
-        select(QueueSlot, Lead, Inbox)
-        .join(CampaignLead, QueueSlot.campaign_lead_id == CampaignLead.id)
-        .join(Lead, CampaignLead.lead_id == Lead.id)
-        .join(Inbox, QueueSlot.inbox_id == Inbox.id)
-        .where(*filters)
-        .order_by(QueueSlot.scheduled_date, QueueSlot.position_in_day, QueueSlot.id)
+        base.order_by(QueueSlot.scheduled_date, QueueSlot.position_in_day, QueueSlot.id)
         .limit(page_size)
         .offset((page - 1) * page_size)
     )
@@ -2094,20 +2145,7 @@ async def list_queue(
     tz = campaign.timezone if campaign else None
 
     return {
-        "items": [
-            {
-                "slot_id": slot.id,
-                "scheduled_date": slot.scheduled_date.isoformat() + "Z",
-                "position_in_day": slot.position_in_day,
-                "sequence_index": slot.sequence_index,
-                "inbox_id": slot.inbox_id,
-                "inbox_email": inbox.email,
-                "lead_email": lead.email,
-                "lead_name": lead.name,
-                "campaign_timezone": tz or "UTC",
-            }
-            for slot, lead, inbox in rows
-        ],
+        "items": [_queue_row(slot, lead, inbox, tz) for slot, lead, inbox in rows],
         "total": total,
         "page": page,
         "page_size": page_size,

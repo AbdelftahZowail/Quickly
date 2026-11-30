@@ -293,9 +293,11 @@ The `tracking_domain_status` field for each inbox is `"ok"`, `"error"`, or `null
 
 ### `GET /api/campaigns`
 
-One page of campaigns with aggregated stats. Query: `page` (default 1), `page_size` (1–200, default 50), `search` (name substring), `sort` (`priority`, `name`, `created`).
+Campaigns with aggregated stats. Call it without paging parameters for the **v2.7.0 response: a plain array** ordered by priority then id. Pass `page` or `page_size` to get a page envelope; `search` (name substring) applies to both, and `sort` (`priority`, `name`, `created`) applies only to the paged response.
 
-**Response:** `{ "items": [...], "total": 4200, "page": 1, "page_size": 50 }`, where each item includes a `stats` object:
+**Response without `page`/`page_size`:** `[ { "id": 1, ... }, ... ]`
+
+**Response with paging:** `{ "items": [...], "total": 4200, "page": 1, "page_size": 50 }`, where each item includes a `stats` object:
 
 ```json
 {
@@ -473,15 +475,17 @@ Delete a variant. Existing email logs referencing the variant are preserved.
 
 ### `GET /api/campaigns/{id}/queue`
 
-One page of scheduled slots, oldest first.
+Scheduled slots, oldest first. Without `page`/`page_size` it returns the **v2.7.0 plain array**; with either parameter it returns a page envelope.
 
 | Query | Type | Default | Description |
 | --- | --- | --- | --- |
-| `page` | int | `1` | 1-based page |
-| `page_size` | int | `100` | 1–500 |
+| `page` | int | — | Omit both paging params for the plain array |
+| `page_size` | int | — | 1–500; enables the envelope |
 | `lead_email` | string | — | Only this lead's slots |
 
-**Response:** `{ "items": [...], "total": 16034, "page": 1, "page_size": 100, "has_more": true }`
+**Response without paging:** `[ { "slot_id": 1, ... }, ... ]`
+
+**Response with paging:** `{ "items": [...], "total": 16034, "page": 1, "page_size": 100, "has_more": true }`
 
 ### `GET /api/campaigns/{id}/queue/summary`
 
@@ -507,7 +511,7 @@ The unpaginated `GET /api/campaigns/{id}/sent` still returns every sent email (w
 
 ### `GET /api/analytics/daily`
 
-Per-day, per-campaign totals for a date range. Query: `start_date`, `end_date` (inclusive `YYYY-MM-DD`) and required repeated `campaign_id` (1–50 ids). Use `/summary` for global totals.
+Per-day, per-campaign totals for a date range. Query: `start_date`, `end_date` (inclusive `YYYY-MM-DD`) and optional repeated `campaign_id`. Without `campaign_id`: every campaign with activity in the range, as in v2.7.0. Use `/summary` for global totals.
 
 ### `GET /api/analytics/summary`
 
@@ -533,9 +537,14 @@ Leads represent contacts. **Creating a lead without enrolling them in a campaign
 
 #### `GET /api/leads`
 
-Lean list of leads, capped at `limit` rows (default 500, max 1000). Use `GET /api/leads/page` for pages and totals; use `GET /api/leads/{id}` for `custom_data` and the interaction timeline.
+Full lead objects for every matching lead, as in v2.7.0: `custom_data`, `pre_send_decision`, `pre_send_check` and `interactions` are included. `fields=lean` (or an explicit `limit`) returns lean rows capped at 1,000. Use `GET /api/leads/page` for pages and totals.
 
-**Query params:** `q`, `status`, `bad_only`, `interest` (below) plus `limit`.
+**Query params:** `q`, `status`, `bad_only`, `interest` (below), `fields`, `limit`.
+
+| Param | Type | Description |
+|---|---|---|
+| `fields` | string | `full` (default) or `lean` |
+| `limit` | int | Applies to lean rows; passing it also selects them. Max 1,000 |
 
 | Param | Type | Description |
 |---|---|---|
@@ -559,10 +568,10 @@ Paged form of the same selection. Query: the same filters plus `page` (default 1
 | `email_verification_status` | Typically `valid`, `invalid`, `pending`, or `null` (other provider values may appear) |
 | `created_at` | Creation timestamp |
 | `campaigns` | Per enrollment: `campaign_id`, `campaign_public_id`, `campaign_name`, `enrolled_at`, **`status`** (enrollment), **`interest`** (reply intent), **`opened`**, **`clicked`**, **`replied`** (booleans for that campaign), `sending_paused`, `from_inbox_email` |
-| `custom_data` | **Detail endpoint only** (`GET /api/leads/{id}`): object of custom template fields |
-| `pre_send_decision` | **Detail endpoint only:** `allow`, `hold`, `deny`, `error_allow`, `error_hold`, or `null` when the pre-send hook has not been asked (see [PRE_SEND_HOOK.md](PRE_SEND_HOOK.md)) |
-| `pre_send_check` | **Detail endpoint only:** details of that decision: `reason`, `reference`, `error`, `checked_at`, `retry_at`, `host`; `null` until asked |
-| `interactions` | **Detail endpoint only:** merged timeline of outbound sends and inbound mirrored messages / reply markers (see below). Empty on list. |
+| `custom_data` | **Full responses only** (`GET /api/leads/{id}` or the default list; omitted with `fields=lean`): object of custom template fields |
+| `pre_send_decision` | **Full responses only:** `allow`, `hold`, `deny`, `error_allow`, `error_hold`, or `null` when the pre-send hook has not been asked (see [PRE_SEND_HOOK.md](PRE_SEND_HOOK.md)) |
+| `pre_send_check` | **Full responses only:** details of that decision: `reason`, `reference`, `error`, `checked_at`, `retry_at`, `host`; `null` until asked |
+| `interactions` | **Full responses only:** merged timeline of outbound sends and inbound mirrored messages / reply markers (see below). Empty in lean rows. |
 
 #### `GET /api/leads/export`
 
@@ -574,7 +583,7 @@ Download leads as **CSV** (`text/csv`). Uses the **same filters** as `GET /api/l
 
 #### `POST /api/leads/bulk-delete`
 
-Delete many leads in one request. Removes each lead's enrollments, queue slots, email logs, replies, notifications and unsubscribe tokens, then runs a **single** full queue recalculation if any lead was deleted. Explicit `lead_ids` are capped at 5,000; use `POST /api/leads/bulk-delete-selection` for a larger selection.
+Delete many leads in one request. Removes each lead's enrollments, queue slots, email logs, replies, notifications and unsubscribe tokens, then runs a **single** full queue recalculation if any lead was deleted. Explicit `lead_ids` are processed in batches, with no per-request cap.
 
 **Body:**
 
@@ -590,7 +599,7 @@ Delete a filtered selection without listing every id. **Body:** `{ "all_selected
 
 #### `POST /api/leads/bulk-status`
 
-Set the same **enrollment status** on **every** `CampaignLead` row for each given lead. Triggers **one** full queue recalculation if anything changed. Either pass `lead_ids` (capped at 5,000) or `all_selected: true` with the same `filters`/`excluded_ids` as the leads list.
+Set the same **enrollment status** on **every** `CampaignLead` row for each given lead. Triggers **one** full queue recalculation if anything changed. Either pass `lead_ids` (batched internally) or `all_selected: true` with the same `filters`/`excluded_ids` as the leads list.
 
 **Body:**
 
@@ -980,13 +989,13 @@ View and manage the global sending schedule across all campaigns.
 
 ### `GET /api/schedule/sent`
 
-One page of sent emails across campaigns. Query: `days_back` (default 30), `limit` (default 200, max 1000), `offset`, `campaign_id`, `q` (lead/name/subject/campaign/inbox substring), `include_body` (default false), `include_events` (default false).
+One page of sent emails across campaigns. Query: `days_back` (default 30), `limit` (default 1000, max 5000), `offset`, `campaign_id`, `q` (lead/name/subject/campaign/inbox substring), `include_body` (default false), `include_events` (default false).
 
 **Response:** Array of sent email rows; body and open/click event lists are included only when requested. Per-row detail: `GET /api/schedule/sent/{log_id}`.
 
 ### `GET /api/schedule/scheduled`
 
-One page of upcoming queue slots. Query: `days_ahead` (default 30), `limit` (default 200, max 1000), `offset`, `campaign_id`, `q`, `include_body` (default false). Per-row detail: `GET /api/schedule/scheduled/{slot_id}`.
+One page of upcoming queue slots. Query: `days_ahead` (default 30), `limit` (default 1000, max 5000), `offset`, `campaign_id`, `q`, `include_body` (default false). Per-row detail: `GET /api/schedule/scheduled/{slot_id}`.
 
 ### `GET /api/schedule/stats`
 

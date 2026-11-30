@@ -608,7 +608,7 @@ async def test_create_and_list_campaign(session):
     assert created.name == "Test Campaign"
 
     campaigns = await list_campaigns(db=session)
-    assert any(c.id == created.id for c in campaigns["items"])
+    assert any(c.id == created.id for c in campaigns)
 
 
 @pytest.mark.asyncio

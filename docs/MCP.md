@@ -34,7 +34,7 @@ MCP requests are checked before the MCP session runs. Tool calls that proxy to `
 
 | Tool | Purpose |
 |------|--------|
-| `list_leads` | One page of leads (`q`, `status`, `bad_only`, `interest`, `page`, `page_size`) — proxies `GET /api/leads/page`; filters combine with AND |
+| `list_leads` | Leads (`q`, `status`, `bad_only`, `interest`); filters combine with AND. Without `page`/`page_size` it returns every matching lead as in 2.7; with either it proxies `GET /api/leads/page` and returns one page of lean rows |
 | `get_lead` | `GET /api/leads/{id}` |
 | `update_lead` | `PATCH /api/leads/{id}` (`name`, `enrollment_status`, `custom_data`) |
 | `delete_lead` | `DELETE /api/leads/{id}` |

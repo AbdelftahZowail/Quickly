@@ -160,11 +160,11 @@ async def test_leaderboard_pending_counts_queue_slots(session):
 @pytest.mark.asyncio
 async def test_campaign_filter_cap(session):
     too_many = list(range(1, MAX_CAMPAIGN_FILTER + 2))
-    with pytest.raises(HTTPException) as exc:
-        await daily_analytics(
-            start_date="2026-03-02", end_date="2026-03-03", campaign_id=too_many, db=session
-        )
-    assert exc.value.status_code == 400
+
+    rows = await daily_analytics(
+        start_date="2026-03-02", end_date="2026-03-03", campaign_id=too_many, db=session
+    )
+    assert rows == []
 
     with pytest.raises(HTTPException) as exc:
         await daily_summary(
@@ -174,7 +174,8 @@ async def test_campaign_filter_cap(session):
 
 
 @pytest.mark.asyncio
-async def test_daily_requires_campaign_selection(session):
-    with pytest.raises(HTTPException) as exc:
-        await daily_analytics(start_date="2026-03-02", end_date="2026-03-03", campaign_id=None, db=session)
-    assert exc.value.status_code == 400
+async def test_daily_without_campaign_selection_returns_global_rows(session):
+    rows = await daily_analytics(
+        start_date="2026-03-02", end_date="2026-03-03", campaign_id=None, db=session
+    )
+    assert isinstance(rows, list)
