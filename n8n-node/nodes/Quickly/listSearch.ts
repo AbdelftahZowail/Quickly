@@ -42,13 +42,13 @@ export async function searchCampaigns(
   try {
     const rows = (await quicklyRequest.call(this, credentials as IDataObject, {
       method: 'GET',
-      path: '/api/campaigns',
+      path: '/api/campaigns/options?limit=1000',
     })) as IDataObject[];
     if (!Array.isArray(rows)) return { results: [] };
     const results: INodeListSearchItems[] = rows.slice(0, 500).map((c) => ({
       name: `${String(c.name ?? '')} (#${c.id})`,
       value: String(c.id),
-      description: `Leads: ${(c.stats as IDataObject)?.total_leads ?? '—'} · Sent: ${(c.stats as IDataObject)?.emails_sent ?? '—'}`,
+      description: c.paused ? 'Paused' : 'Active',
     }));
     return { results: applyFilter(results, filter) };
   } catch {

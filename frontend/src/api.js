@@ -3,11 +3,53 @@ const API_ROOT = '/api';
 // In-memory stale-while-revalidate cache.
 // Stores the last successful GET response for each path so pages can show
 // instant data on re-visit while fresh data arrives in the background.
+// Bounded by entries and bytes: an unbounded Map would keep every list the
+// user has ever opened (with campaign stats and lead rows) for the tab's life.
+const CACHE_MAX_ENTRIES = 40;
+const CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const _memCache = new Map();
+let _memCacheBytes = 0;
+
+// In-flight GET de-duplication: pages refresh on focus, on a timer and on SSE
+// at the same time; without this the browser issues the same request twice.
+const _inflightGets = new Map();
+
+function _cacheSize(data) {
+  try {
+    return (JSON.stringify(data) || '').length;
+  } catch {
+    return 0;
+  }
+}
+
+function _cacheSet(path, data) {
+  const previous = _memCache.get(path);
+  if (previous) {
+    _memCache.delete(path);
+    _memCacheBytes -= previous.bytes;
+  }
+  const bytes = _cacheSize(data);
+  _memCache.set(path, { data, bytes });
+  _memCacheBytes += bytes;
+  while (_memCache.size > CACHE_MAX_ENTRIES || _memCacheBytes > CACHE_MAX_BYTES) {
+    const oldest = _memCache.keys().next().value;
+    if (oldest === undefined) break;
+    const entry = _memCache.get(oldest);
+    _memCache.delete(oldest);
+    _memCacheBytes -= entry.bytes;
+  }
+}
 
 export const apiCache = {
   /** Return the last successful response for the given path, or undefined. */
-  get: (path) => _memCache.get(path),
+  get: (path) => {
+    const entry = _memCache.get(path);
+    if (!entry) return undefined;
+    // Refresh recency: Map keeps insertion order, so re-insert on a hit.
+    _memCache.delete(path);
+    _memCache.set(path, entry);
+    return entry.data;
+  },
 };
 
 // Import the in-memory token getter
@@ -106,9 +148,12 @@ async function request(path, options = {}) {
       }
       const retryData = await retryRes.json();
       scheduleReloadIfRestoreComplete(retryRes);
-      if (method === 'GET') _memCache.set(path, retryData);
+      if (method === 'GET') _cacheSet(path, retryData);
       return retryData;
-    } catch {
+    } catch (e) {
+      // A caller that unmounted mid-retry aborts its own request; that is not
+      // an expired session and must not bounce the user to /login.
+      if (e.name === 'AbortError') throw e;
       // Refresh failed – redirect to login (unless already there – see
       // _redirectToLoginIfNeeded – otherwise the login page reload-loops).
       _redirectToLoginIfNeeded();
@@ -120,7 +165,7 @@ async function request(path, options = {}) {
   }
   const data = await res.json();
   scheduleReloadIfRestoreComplete(res);
-  if (method === 'GET') _memCache.set(path, data);
+  if (method === 'GET') _cacheSet(path, data);
   return data;
 }
 
@@ -193,7 +238,22 @@ export async function postJsonForDownload(path, data) {
 }
 
 export const api = {
-  get: (path) => request(path, { method: 'GET' }),
+  get: (path, options = {}) => {
+    // A caller that supplies a signal wants its own cancellable request;
+    // sharing an in-flight promise would let one abort kill another reader.
+    if (options.signal) {
+      return request(path, { method: 'GET', signal: options.signal });
+    }
+    // Collapse identical concurrent GETs (focus + timer + SSE refresh often
+    // land together) into one request; every caller still receives the result.
+    const existing = _inflightGets.get(path);
+    if (existing) return existing;
+    const promise = request(path, { method: 'GET' }).finally(() => {
+      _inflightGets.delete(path);
+    });
+    _inflightGets.set(path, promise);
+    return promise;
+  },
   post: (path, data) => request(path, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) }),
   put: (path, data) => request(path, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) }),
   patch: (path, data) => request(path, { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(data) }),

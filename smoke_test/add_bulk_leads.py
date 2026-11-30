@@ -85,7 +85,7 @@ def http_delete(url: str) -> Any:
 
 
 def choose_campaign(base_url: str, campaign_id: int | None) -> int:
-    campaigns = http_get_json(f"{base_url.rstrip('/')}/api/campaigns")
+    campaigns = http_get_json(f"{base_url.rstrip('/')}/api/campaigns/options?limit=1000")
     if not campaigns:
         print("No campaigns found on the server. Create a campaign first.")
         sys.exit(1)

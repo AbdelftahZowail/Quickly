@@ -205,7 +205,6 @@ PROVIDERS: dict[str, BaseVerificationProvider] = {
 }
 
 DEFAULT_PROVIDER = "mailtester_ninja"
-ALL_PROVIDER_NAMES = ["mailtester_ninja", "custom"]
 
 
 def get_provider(name: str | None = None) -> BaseVerificationProvider:
@@ -223,26 +222,3 @@ async def verify_single(email: str, api_key: str, provider_name: str | None = No
     """Verify a single email using the specified (or default) provider."""
     provider = get_provider(provider_name)
     return await provider.verify(email, api_key)
-
-
-async def verify_batch(
-    emails: list[str],
-    api_key: str,
-    provider_name: str | None = None,
-    concurrency: int = 5,
-    delay: float = 1.0,
-) -> list[VerificationResult]:
-    """Verify a list of emails with bounded concurrency."""
-    provider = get_provider(provider_name)
-    sem = asyncio.Semaphore(concurrency)
-    results: list[VerificationResult] = []
-
-    async def _verify_one(em: str) -> VerificationResult:
-        async with sem:
-            result = await provider.verify(em, api_key)
-            await asyncio.sleep(delay)
-            return result
-
-    tasks = [_verify_one(em) for em in emails]
-    results = await asyncio.gather(*tasks)
-    return list(results)

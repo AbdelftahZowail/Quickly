@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { useVisibleInterval } from '../utils/useVisibleInterval';
 
 const UniboxNotificationsContext = createContext({ count: 0, refresh: () => {} });
 
@@ -12,7 +13,6 @@ const UniboxNotificationsContext = createContext({ count: 0, refresh: () => {} }
  */
 export function UniboxNotificationsProvider({ children }) {
   const [count, setCount] = useState(0);
-  const timerRef = useRef(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -25,12 +25,8 @@ export function UniboxNotificationsProvider({ children }) {
     }
   }, []);
 
-  // Polling fallback every 60 s.
-  useEffect(() => {
-    refresh();
-    timerRef.current = setInterval(refresh, 60_000);
-    return () => clearInterval(timerRef.current);
-  }, [refresh]);
+  // Polling fallback every 60 s, paused while the tab is hidden.
+  useVisibleInterval(refresh, 60_000);
 
   // Real-time updates via the existing unibox SSE stream.
   useEffect(() => {

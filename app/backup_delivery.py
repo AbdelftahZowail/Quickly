@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
-from app.backup_package import pack_backup
+from app.backup_package import pack_backup_to_file
 
 log = logging.getLogger("quickly.backup_delivery")
 
 
-def wrap_pg_dump_for_backup_config(manifest: dict, dump: bytes, cfg: dict) -> bytes:
-    """Package *dump* using *cfg* from :func:`app.app_settings.get_backup_config`."""
+def wrap_pg_dump_path_for_backup_config(
+    manifest: dict, dump_path: str | Path, cfg: dict, out_path: str | Path
+) -> None:
+    """Stream *dump_path* into the packaged backup at *out_path* using *cfg*."""
     hint = (cfg.get("backup_encryption_hint") or "").strip()
     want = bool(cfg.get("encrypt_backups"))
     pwd = (cfg.get("backup_encryption_password") or "").strip()
@@ -18,9 +21,10 @@ def wrap_pg_dump_for_backup_config(manifest: dict, dump: bytes, cfg: dict) -> by
         log.warning(
             "Backup encryption is enabled but no password is configured; writing unencrypted .qbk"
         )
-    return pack_backup(
+    pack_backup_to_file(
         manifest,
-        dump,
+        dump_path,
+        out_path,
         encrypt=encrypted,
         password=pwd if encrypted else None,
         password_hint=hint,

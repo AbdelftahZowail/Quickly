@@ -592,9 +592,9 @@ async def set_scheduling_strategy_endpoint(
         # recalculation sees the new value.
         await db.commit()
 
-        from app.routers.schedule import run_recalculate_all_in_new_session
+        from app.routers.schedule import enqueue_global_recalculate
 
-        background_tasks.add_task(run_recalculate_all_in_new_session)
+        await enqueue_global_recalculate(background_tasks)
 
         return {"ok": True, "scheduling_strategy": payload.scheduling_strategy}
     except ValueError as e:
@@ -654,12 +654,14 @@ async def get_server_info():
     for custom tracking domains instead (see docs).
     """
     from app.deployment_flags import custom_tracking_cname_ui_enabled
+    from app.telemetry import app_version
 
     base_url = settings.base_url.rstrip("/")
     parsed = urllib.parse.urlparse(base_url)
     # Strip port from netloc for use as a CNAME target
     cname_target = parsed.hostname or parsed.netloc or base_url
     return {
+        "version": app_version(),
         "base_url": base_url,
         "cname_target": cname_target,
         "custom_tracking_cname_ui_enabled": custom_tracking_cname_ui_enabled(),

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import logo from '../../assets/quickly_logo.svg';
 import {
@@ -31,8 +31,6 @@ const links = [
   { to: '/settings#general', label: 'Settings', icon: <RiSettingsLine size={20} /> },
 ];
 
-const APP_VERSION = '0.1.0';
-
 function getOS() {
   const ua = navigator.userAgent;
   if (/Windows NT 10|Windows NT 11/.test(ua)) return 'Windows 10/11';
@@ -54,7 +52,7 @@ function getBrowser() {
   return 'Unknown';
 }
 
-function buildBugUrl() {
+function buildBugUrl(version) {
   const body = [
     '## 🐛 Bug Report',
     '',
@@ -75,7 +73,7 @@ function buildBugUrl() {
     '**Environment**',
     `- OS: ${getOS()}`,
     `- Browser: ${getBrowser()}`,
-    `- Quickly version: ${APP_VERSION}`,
+    `- Quickly version: ${version || 'unknown'}`,
   ].join('\n');
   return `https://github.com/AbdelftahZowail/Quickly/issues/new?labels=bug&title=%5BBug%5D%20&body=${encodeURIComponent(body)}`;
 }
@@ -100,7 +98,8 @@ export default function Sidebar({ collapsed, onToggle }) {
   const { count: unreadCount } = useUniboxNotifications();
   const { count: notifUnreadCount } = useNotifications();
   const { startOnboarding } = useOnboarding();
-  const { overallStatus } = useSystemHealth();
+  const { overallStatus, rawData } = useSystemHealth();
+  const appVersion = rawData?.version && rawData.version !== 'unknown' ? rawData.version : null;
   const [helpOpen, setHelpOpen] = useState(false);
   const helpRef = useRef(null);
 
@@ -255,7 +254,7 @@ export default function Sidebar({ collapsed, onToggle }) {
 
               {/* Report a Bug */}
               <a
-                href={buildBugUrl()}
+                href={buildBugUrl(appVersion)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="block px-3 py-2 text-sm text-gray-300 hover:text-primary hover:bg-gray-700"
@@ -279,7 +278,15 @@ export default function Sidebar({ collapsed, onToggle }) {
         </div>
 
         {/* Collapse toggle */}
-        <div className="flex justify-end mr-1">
+        <div className="flex items-center justify-between mr-1">
+        {!collapsed && (
+          <span
+            className="pl-2 text-[11px] leading-none text-gray-500 select-text"
+            title={appVersion ? `Quickly ${appVersion}` : 'Development build'}
+          >
+            {appVersion ? `v${appVersion}` : 'dev'}
+          </span>
+        )}
         <button
           onClick={onToggle}
           onMouseDown={e => e.preventDefault()}

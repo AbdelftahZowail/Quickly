@@ -77,6 +77,24 @@ class LeadResponse(BaseModel):
         from_attributes = True
 
 
+class LeadListItem(BaseModel):
+    """Lean lead row for list/picker payloads.
+
+    Detail views fetch ``LeadResponse`` by id, which carries ``custom_data`` and
+    the interaction timeline.
+    """
+    id: int
+    email: str
+    name: str
+    provider: Optional[str] = None
+    email_verification_status: Optional[str] = None
+    created_at: datetime
+    campaigns: List["LeadCampaignInfo"] = []
+
+    class Config:
+        from_attributes = True
+
+
 class LeadSelectionFilters(BaseModel):
     q: Optional[str] = None
     status: Optional[str] = None

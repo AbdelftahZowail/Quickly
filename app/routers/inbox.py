@@ -413,7 +413,7 @@ async def update_inbox(
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     await db.refresh(inbox)
     inbox.effective_max_per_day = _compute_effective_limit(inbox)
     await _maybe_complete_ramp_up(inbox, db)
@@ -573,7 +573,7 @@ async def pause_inbox(
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
         log.info("pause_inbox: inbox=%s slots redistributed via recalculation (queued)", inbox_id)
 
     await db.refresh(inbox)
@@ -640,7 +640,7 @@ async def unpause_inbox(
     await db.commit()
     from app.routers.schedule import enqueue_global_recalculate
 
-    enqueue_global_recalculate(background_tasks)
+    await enqueue_global_recalculate(background_tasks)
 
     await db.refresh(inbox)
     inbox.effective_max_per_day = _compute_effective_limit(inbox)

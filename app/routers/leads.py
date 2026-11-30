@@ -8,11 +8,11 @@ from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import delete, exists, func, or_, select
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.campaign_lead_status import LEAD_INTERESTS, normalize_enrollment_status, normalize_interest
+from app.campaign_lead_status import LEAD_INTERESTS, normalize_enrollment_status
 from app.database import get_db
 from app.lead_inbox_resolution import from_inbox_email_by_lead_campaign
 from app.models import (
@@ -36,6 +36,7 @@ from app.schemas import (
     LeadCreate,
     LeadRecoverRequest,
     LeadResponse,
+    LeadListItem,
     LeadUpdate,
     LeadCampaignInfo,
     MarkReplied,
@@ -115,6 +116,43 @@ def _lead_to_response(
     )
 
 
+def _lead_to_list_item(
+    lead: Lead,
+    opened: set[tuple[int, int]],
+    clicked: set[tuple[int, int]],
+    replied: set[tuple[int, int]],
+    *,
+    inbox_by_pair: dict[tuple[int, int], str] | None = None,
+) -> LeadListItem:
+    """List row without custom_data or the interaction timeline."""
+    ib = inbox_by_pair or {}
+    camps = [
+        LeadCampaignInfo(
+            campaign_id=cl.campaign_id,
+            campaign_public_id=cl.campaign.public_id if cl.campaign else "",
+            campaign_name=cl.campaign.name if cl.campaign else "",
+            enrolled_at=cl.enrolled_at,
+            status=getattr(cl, "enrollment_status", None) or "active",
+            interest=cl.interest_status,
+            opened=(lead.id, cl.campaign_id) in opened,
+            clicked=(lead.id, cl.campaign_id) in clicked,
+            replied=(lead.id, cl.campaign_id) in replied,
+            sending_paused=cl.sending_paused,
+            from_inbox_email=ib.get((lead.id, cl.campaign_id)),
+        )
+        for cl in lead.campaign_leads
+    ]
+    return LeadListItem(
+        id=lead.id,
+        email=lead.email,
+        name=lead.name or "",
+        provider=lead.provider,
+        email_verification_status=lead.email_verification_status,
+        created_at=lead.created_at,
+        campaigns=camps,
+    )
+
+
 def _lead_query_with_campaigns():
     return select(Lead).options(
         selectinload(Lead.campaign_leads).selectinload(CampaignLead.campaign),
@@ -155,14 +193,15 @@ def _optional_interest_for_stmt(interest: str | None) -> str | None:
     return _parse_interest_filter_param(s)
 
 
-def _build_leads_stmt(
+def _lead_filter_conditions(
     *,
     q: str | None,
     status: str | None,
     bad_only: bool,
     interest: str | None,
-):
-    stmt = _lead_query_with_campaigns().order_by(Lead.id.desc())
+) -> list:
+    """Predicates for one lead-list selection, shared by reads and bulk writes."""
+    conds = []
     if bad_only:
         bounced_enrollment = exists(
             select(1).select_from(CampaignLead).where(
@@ -170,7 +209,7 @@ def _build_leads_stmt(
                 CampaignLead.enrollment_status == "bounced",
             )
         )
-        stmt = stmt.where(
+        conds.append(
             or_(
                 Lead.email_verification_status.in_(("invalid", "risky")),
                 Lead.status.in_(("invalid", "bounced")),
@@ -183,7 +222,7 @@ def _build_leads_stmt(
 
     merged_enrollment_interest = False
     if st and st not in ("invalid", "replied") and intr is not None:
-        stmt = stmt.where(
+        conds.append(
             exists(
                 select(1).select_from(CampaignLead).where(
                     CampaignLead.lead_id == Lead.id,
@@ -194,18 +233,18 @@ def _build_leads_stmt(
         )
         merged_enrollment_interest = True
     elif st == "invalid":
-        stmt = stmt.where(
+        conds.append(
             or_(
                 Lead.email_verification_status == "invalid",
                 Lead.status == "invalid",
             )
         )
     elif st == "replied":
-        stmt = stmt.where(
+        conds.append(
             exists(select(1).select_from(LeadReply).where(LeadReply.lead_id == Lead.id))
         )
     elif st:
-        stmt = stmt.where(
+        conds.append(
             exists(
                 select(1).select_from(CampaignLead).where(
                     CampaignLead.lead_id == Lead.id,
@@ -215,7 +254,7 @@ def _build_leads_stmt(
         )
 
     if intr is not None and not merged_enrollment_interest:
-        stmt = stmt.where(
+        conds.append(
             exists(
                 select(1).select_from(CampaignLead).where(
                     CampaignLead.lead_id == Lead.id,
@@ -226,8 +265,19 @@ def _build_leads_stmt(
 
     if q and q.strip():
         pat = f"%{q.strip()}%"
-        stmt = stmt.where(or_(Lead.email.ilike(pat), Lead.name.ilike(pat)))
-    return stmt
+        conds.append(or_(Lead.email.ilike(pat), Lead.name.ilike(pat)))
+    return conds
+
+
+def _build_leads_stmt(
+    *,
+    q: str | None,
+    status: str | None,
+    bad_only: bool,
+    interest: str | None,
+):
+    conds = _lead_filter_conditions(q=q, status=status, bad_only=bad_only, interest=interest)
+    return _lead_query_with_campaigns().where(*conds).order_by(Lead.id.desc())
 
 
 async def _reset_all_enrollments_for_lead(db: AsyncSession, lead_id: int) -> None:
@@ -513,11 +563,15 @@ async def _finalize_lead_recovery(
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
 
 
-@router.get("", response_model=list[LeadResponse])
+MAX_UNPAGED_LEADS = 1000
+
+
+@router.get("", response_model=list[LeadListItem])
 async def list_leads(
+    limit: int = Query(500, ge=1, le=MAX_UNPAGED_LEADS),
     status: str | None = Query(None),
     bad_only: bool = Query(
         False,
@@ -531,44 +585,90 @@ async def list_leads(
     db: AsyncSession = Depends(get_db),
 ):
     intr = _optional_interest_for_stmt(interest)
-    stmt = _build_leads_stmt(q=q, status=status, bad_only=bad_only, interest=intr)
+    stmt = _build_leads_stmt(q=q, status=status, bad_only=bad_only, interest=intr).limit(limit)
     result = await db.execute(stmt)
     leads = result.scalars().all()
     ids = [x.id for x in leads]
     opened, clicked, replied = await _engagement_pair_sets(db, ids)
-    pairs: set[tuple[int, int]] = set()
-    for x in leads:
-        for cl in x.campaign_leads:
-            pairs.add((x.id, cl.campaign_id))
+    pairs: set[tuple[int, int]] = {(x.id, cl.campaign_id) for x in leads for cl in x.campaign_leads}
     inbox_by_pair = await from_inbox_email_by_lead_campaign(db, pairs)
-    interactions_map = await _fetch_lead_interactions_batch(db, ids) if ids else {}
     return [
-        _lead_to_response(
-            x, opened, clicked, replied,
-            interactions=interactions_map.get(x.id, []),
-            inbox_by_pair=inbox_by_pair,
-        )
+        _lead_to_list_item(x, opened, clicked, replied, inbox_by_pair=inbox_by_pair)
         for x in leads
     ]
 
 
-async def _resolve_lead_selection_ids(db: AsyncSession, body: LeadSelectionRequest) -> list[int]:
+MAX_SELECTION_IDS = 5000
+
+
+def _selection_subquery(body: LeadSelectionRequest):
+    """``SELECT lead.id`` for a bulk selection, without materialising it in Python."""
+    if body.all_selected:
+        f = body.filters
+        stmt = select(Lead.id).where(
+            *_lead_filter_conditions(
+                q=f.q,
+                status=f.status,
+                bad_only=f.bad_only,
+                interest=_optional_interest_for_stmt(f.interest),
+            )
+        )
+        if body.excluded_ids:
+            stmt = stmt.where(~Lead.id.in_(body.excluded_ids))
+        return stmt
+
+    ids = list(dict.fromkeys(body.lead_ids))
+    if len(ids) > MAX_SELECTION_IDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"select at most {MAX_SELECTION_IDS} leads per request; use all_selected with filters",
+        )
+    return select(Lead.id).where(Lead.id.in_(ids))
+
+
+DELETE_BATCH = 1000
+
+
+async def _iter_selected_lead_batches(db: AsyncSession, body: LeadSelectionRequest):
+    """Yield the selection in keyset batches so deletes stay bounded.
+
+    Deleting campaign leads can change a filter that reads them (for example
+    ``status=active``).  Each batch deletes only its own rows, so the filter
+    still matches unprocessed leads and never re-reads a partially mutated
+    selection.
+    """
     if not body.all_selected:
-        return list(dict.fromkeys(body.lead_ids))
+        ids = list(dict.fromkeys(body.lead_ids))
+        if len(ids) > MAX_SELECTION_IDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"select at most {MAX_SELECTION_IDS} leads per request",
+            )
+        for start in range(0, len(ids), DELETE_BATCH):
+            yield ids[start : start + DELETE_BATCH]
+        return
 
     f = body.filters
-    intr = _optional_interest_for_stmt(f.interest)
-    stmt = _build_leads_stmt(
+    conds = _lead_filter_conditions(
         q=f.q,
         status=f.status,
         bad_only=f.bad_only,
-        interest=intr,
+        interest=_optional_interest_for_stmt(f.interest),
     )
-    if body.excluded_ids:
-        stmt = stmt.where(~Lead.id.in_(body.excluded_ids))
-
-    result = await db.execute(stmt.with_only_columns(Lead.id))
-    return [int(x) for x in result.scalars().all()]
+    cursor: int | None = None
+    while True:
+        stmt = select(Lead.id).where(*conds)
+        if body.excluded_ids:
+            stmt = stmt.where(~Lead.id.in_(body.excluded_ids))
+        if cursor is not None:
+            stmt = stmt.where(Lead.id < cursor)
+        batch = (
+            await db.execute(stmt.order_by(Lead.id.desc()).limit(DELETE_BATCH))
+        ).scalars().all()
+        if not batch:
+            return
+        cursor = batch[-1]
+        yield [int(x) for x in batch]
 
 
 @router.get("/page")
@@ -601,14 +701,9 @@ async def list_leads_page(
         for cl in x.campaign_leads:
             pairs.add((x.id, cl.campaign_id))
     inbox_by_pair = await from_inbox_email_by_lead_campaign(db, pairs)
-    interactions_map = await _fetch_lead_interactions_batch(db, ids) if ids else {}
 
     items = [
-        _lead_to_response(
-            x, opened, clicked, replied,
-            interactions=interactions_map.get(x.id, []),
-            inbox_by_pair=inbox_by_pair,
-        )
+        _lead_to_list_item(x, opened, clicked, replied, inbox_by_pair=inbox_by_pair)
         for x in leads
     ]
 
@@ -619,6 +714,34 @@ async def list_leads_page(
         "page_size": page_size,
         "has_more": offset + len(items) < total,
     }
+
+
+EXPORT_BATCH = 500
+
+
+def _csv_chunk(buf: io.StringIO) -> str:
+    value = buf.getvalue()
+    buf.seek(0)
+    buf.truncate(0)
+    return value
+
+
+async def _collect_custom_keys(db: AsyncSession, conds: list) -> list[str]:
+    """Union of custom_data keys over the export selection, batched by lead id."""
+    keys: set[str] = set()
+    cursor = None
+    while True:
+        stmt = select(Lead.id, Lead.custom_data).where(*conds)
+        if cursor is not None:
+            stmt = stmt.where(Lead.id < cursor)
+        batch = (await db.execute(stmt.order_by(Lead.id.desc()).limit(EXPORT_BATCH))).all()
+        if not batch:
+            break
+        cursor = batch[-1].id
+        for _lid, cd in batch:
+            if isinstance(cd, dict):
+                keys.update(cd.keys())
+    return sorted(keys)
 
 
 @router.get("/export")
@@ -632,23 +755,10 @@ async def export_leads_csv(
     q: str | None = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """CSV export aligned with the Leads UI: core columns plus all custom_data keys."""
+    """Stream a CSV of the current selection; memory stays at one batch."""
     intr = _optional_interest_for_stmt(interest)
-    stmt = _build_leads_stmt(q=q, status=status, bad_only=bad_only, interest=intr)
-    result = await db.execute(stmt)
-    leads = list(result.scalars().all())
-    ids = [x.id for x in leads]
-    opened, clicked, replied = await _engagement_pair_sets(db, ids)
-
-    custom_keys: set[str] = set()
-    for lead in leads:
-        cd = lead.custom_data
-        if isinstance(cd, dict):
-            custom_keys.update(cd.keys())
-    sorted_custom = sorted(custom_keys)
-
-    output = io.StringIO()
-    writer = csv.writer(output)
+    conds = _lead_filter_conditions(q=q, status=status, bad_only=bad_only, interest=intr)
+    sorted_custom = await _collect_custom_keys(db, conds)
     header = [
         "id",
         "email",
@@ -659,51 +769,72 @@ async def export_leads_csv(
         "enrolled_earliest",
         *sorted_custom,
     ]
-    writer.writerow(header)
 
-    for lead in leads:
-        camps = "; ".join(cl.campaign.name for cl in lead.campaign_leads if cl.campaign)
-        enc_payload = []
-        for cl in lead.campaign_leads:
-            c = cl.campaign
-            pair = (lead.id, cl.campaign_id)
-            enc_payload.append(
-                {
-                    "campaign_id": cl.campaign_id,
-                    "campaign_public_id": c.public_id if c else "",
-                    "campaign_name": c.name if c else "",
-                    "status": getattr(cl, "enrollment_status", None) or "active",
-                    "interest": cl.interest_status,
-                    "opened": pair in opened,
-                    "clicked": pair in clicked,
-                    "replied": pair in replied,
-                    "sending_paused": cl.sending_paused,
-                }
+    async def rows():
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(header)
+        yield _csv_chunk(buf)
+
+        cursor = None
+        while True:
+            stmt = _lead_query_with_campaigns().where(*conds)
+            if cursor is not None:
+                stmt = stmt.where(Lead.id < cursor)
+            batch = (
+                await db.execute(stmt.order_by(Lead.id.desc()).limit(EXPORT_BATCH))
+            ).scalars().all()
+            if not batch:
+                break
+            cursor = batch[-1].id
+            opened, clicked, replied = await _engagement_pair_sets(
+                db, [lead.id for lead in batch]
             )
-        row = [
-            lead.id,
-            lead.email or "",
-            lead.name or "",
-            lead.email_verification_status or "",
-            camps,
-            json.dumps(enc_payload, ensure_ascii=False),
-            _enrolled_earliest_iso(lead),
-        ]
-        cd = lead.custom_data if isinstance(lead.custom_data, dict) else {}
-        for k in sorted_custom:
-            val = cd.get(k, "")
-            if val is None:
-                row.append("")
-            elif isinstance(val, (dict, list)):
-                row.append(json.dumps(val, ensure_ascii=False))
-            else:
-                row.append(str(val))
-        writer.writerow(row)
 
-    output.seek(0)
+            for lead in batch:
+                camps = "; ".join(cl.campaign.name for cl in lead.campaign_leads if cl.campaign)
+                enc_payload = []
+                for cl in lead.campaign_leads:
+                    c = cl.campaign
+                    pair = (lead.id, cl.campaign_id)
+                    enc_payload.append(
+                        {
+                            "campaign_id": cl.campaign_id,
+                            "campaign_public_id": c.public_id if c else "",
+                            "campaign_name": c.name if c else "",
+                            "status": getattr(cl, "enrollment_status", None) or "active",
+                            "interest": cl.interest_status,
+                            "opened": pair in opened,
+                            "clicked": pair in clicked,
+                            "replied": pair in replied,
+                            "sending_paused": cl.sending_paused,
+                        }
+                    )
+                row = [
+                    lead.id,
+                    lead.email or "",
+                    lead.name or "",
+                    lead.email_verification_status or "",
+                    camps,
+                    json.dumps(enc_payload, ensure_ascii=False),
+                    _enrolled_earliest_iso(lead),
+                ]
+                cd = lead.custom_data if isinstance(lead.custom_data, dict) else {}
+                for k in sorted_custom:
+                    val = cd.get(k, "")
+                    if val is None:
+                        row.append("")
+                    elif isinstance(val, (dict, list)):
+                        row.append(json.dumps(val, ensure_ascii=False))
+                    else:
+                        row.append(str(val))
+                writer.writerow(row)
+
+            yield _csv_chunk(buf)
+
     suffix = "bounced_invalid" if bad_only else "export"
     return StreamingResponse(
-        iter([output.getvalue()]),
+        rows(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="leads_{suffix}.csv"'},
     )
@@ -715,87 +846,36 @@ async def bulk_delete_leads_selection(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    lead_ids = await _resolve_lead_selection_ids(db, body)
-
-    if not lead_ids:
-        return {"ok": True, "deleted": 0}
-
-    BATCH_SIZE = 1000
-    all_campaign_ids: set[int] = set()
     deleted = 0
-
-    for start_idx in range(0, len(lead_ids), BATCH_SIZE):
-        batch_ids = lead_ids[start_idx:start_idx + BATCH_SIZE]
-
-        campaign_result = await db.execute(
-            select(CampaignLead.campaign_id)
-            .where(CampaignLead.lead_id.in_(batch_ids))
-            .distinct()
-        )
-        all_campaign_ids.update(
-            int(cid) for (cid,) in campaign_result.all()
-        )
-
-        await db.execute(
-            delete(Notification).where(
-                Notification.lead_id.in_(batch_ids)
-            )
-        )
-
-        await db.execute(
-            delete(LeadUnsubscribeToken).where(
-                LeadUnsubscribeToken.lead_id.in_(batch_ids)
-            )
-        )
-
-        await db.execute(
-            delete(EmailLog).where(
-                EmailLog.lead_id.in_(batch_ids)
-            )
-        )
-
-        await db.execute(
-            delete(LeadReply).where(
-                LeadReply.lead_id.in_(batch_ids)
-            )
-        )
-
-        await db.execute(
-            delete(QueueSlot).where(
-                QueueSlot.campaign_lead_id.in_(
-                    select(CampaignLead.id).where(
-                        CampaignLead.lead_id.in_(batch_ids)
-                    )
-                )
-            )
-        )
-
-        await db.execute(
-            delete(CampaignLead).where(
-                CampaignLead.lead_id.in_(batch_ids)
-            )
-        )
-
-        result = await db.execute(
-            delete(Lead).where(
-                Lead.id.in_(batch_ids)
-            )
-        )
-
-        deleted += result.rowcount or 0
+    async for batch in _iter_selected_lead_batches(db, body):
+        deleted += await _delete_lead_batch(db, batch)
 
     if deleted:
         await db.commit()
-
-    if all_campaign_ids:
-        log.info(
-            "bulk_delete_leads_selection: deleted %d lead(s); recalc (campaigns touched)",
-            deleted,
-        )
+        log.info("bulk_delete_leads_selection: deleted %d lead(s); global recalc queued", deleted)
         from app.routers.schedule import enqueue_global_recalculate
-        enqueue_global_recalculate(background_tasks)
+
+        await enqueue_global_recalculate(background_tasks)
 
     return {"ok": True, "deleted": deleted}
+
+
+async def _delete_lead_batch(db: AsyncSession, ids: list[int]) -> int:
+    selected = select(Lead.id).where(Lead.id.in_(ids))
+    await db.execute(delete(Notification).where(Notification.lead_id.in_(selected)))
+    await db.execute(delete(LeadUnsubscribeToken).where(LeadUnsubscribeToken.lead_id.in_(selected)))
+    await db.execute(delete(EmailLog).where(EmailLog.lead_id.in_(selected)))
+    await db.execute(delete(LeadReply).where(LeadReply.lead_id.in_(selected)))
+    await db.execute(
+        delete(QueueSlot).where(
+            QueueSlot.campaign_lead_id.in_(
+                select(CampaignLead.id).where(CampaignLead.lead_id.in_(selected))
+            )
+        )
+    )
+    await db.execute(delete(CampaignLead).where(CampaignLead.lead_id.in_(selected)))
+    result = await db.execute(delete(Lead).where(Lead.id.in_(ids)))
+    return result.rowcount or 0
 
 
 @router.post("/bulk-delete")
@@ -806,32 +886,22 @@ async def bulk_delete_leads(
 ):
     if not body.lead_ids:
         return {"ok": True, "deleted": 0}
-    all_campaign_ids: set[int] = set()
+    ids = list(dict.fromkeys(body.lead_ids))
+    if len(ids) > MAX_SELECTION_IDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"select at most {MAX_SELECTION_IDS} leads per request",
+        )
     deleted = 0
-    for lead_id in body.lead_ids:
-        res = await db.execute(select(Lead).where(Lead.id == lead_id))
-        lead = res.scalar_one_or_none()
-        if not lead:
-            continue
-        cl_res = await db.execute(
-            select(CampaignLead.campaign_id).where(CampaignLead.lead_id == lead_id),
-        )
-        for (cid,) in cl_res.all():
-            all_campaign_ids.add(cid)
-        await db.execute(delete(EmailLog).where(EmailLog.lead_id == lead_id))
-        await db.execute(delete(LeadReply).where(LeadReply.lead_id == lead_id))
-        await db.delete(lead)
-        deleted += 1
+    for start in range(0, len(ids), DELETE_BATCH):
+        deleted += await _delete_lead_batch(db, ids[start : start + DELETE_BATCH])
 
-    if all_campaign_ids:
-        log.info(
-            "bulk_delete_leads: deleted %d lead(s); recalc (campaigns touched)",
-            deleted,
-        )
+    if deleted:
         await db.commit()
+        log.info("bulk_delete_leads: deleted %d lead(s); global recalc queued", deleted)
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     return {"ok": True, "deleted": deleted}
 
 
@@ -841,33 +911,29 @@ async def bulk_update_lead_status(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    lead_ids = await _resolve_lead_selection_ids(
-        db,
+    selected = _selection_subquery(
         LeadSelectionRequest(
             all_selected=body.all_selected,
             lead_ids=body.lead_ids,
             excluded_ids=body.excluded_ids,
             filters=body.filters,
-        ),
+        )
     )
-    if not lead_ids:
-        return {"ok": True, "updated": 0}
     target = normalize_enrollment_status(body.enrollment_status)
-    changed = False
-    updated = 0
-    for lead_id in lead_ids:
-        res = await db.execute(select(CampaignLead).where(CampaignLead.lead_id == lead_id))
-        for cl in res.scalars().all():
-            if cl.enrollment_status != target:
-                cl.enrollment_status = target
-                changed = True
-                updated += 1
-    await db.flush()
-    if changed:
+    result = await db.execute(
+        update(CampaignLead)
+        .where(
+            CampaignLead.lead_id.in_(selected),
+            CampaignLead.enrollment_status != target,
+        )
+        .values(enrollment_status=target)
+    )
+    updated = result.rowcount or 0
+    if updated:
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     return {"ok": True, "updated": updated}
 
 
@@ -1051,13 +1117,13 @@ async def update_lead(
 
     if enrollment_changed:
         log.info(
-            "Lead %s enrollment_status bulk-updated; triggering full recalculation",
+            "Lead %s enrollment_status bulk-updated; triggering global recalculation",
             lead_id,
         )
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
 
     result2 = await db.execute(
         _lead_query_with_campaigns().where(Lead.id == lead_id),
@@ -1154,14 +1220,14 @@ async def delete_lead(
 
     if campaign_ids:
         log.info(
-            "Lead %s deleted (campaigns=%s); triggering full recalculation",
+            "Lead %s deleted (campaigns=%s); triggering global recalculation",
             lead_id,
             campaign_ids,
         )
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
 
-        enqueue_global_recalculate(background_tasks)
+        await enqueue_global_recalculate(background_tasks)
     return {"ok": True}
 
 

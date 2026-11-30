@@ -100,11 +100,13 @@ async function runCampaign(
 ): Promise<IDataObject | INodeExecutionData> {
   const cid = getRl(ctx, i, 'campaignId');
   switch (operation) {
-    case 'getAll':
-      return (await quicklyRequest.call(ctx, credentials, {
+    case 'getAll': {
+      const page = (await quicklyRequest.call(ctx, credentials, {
         method: 'GET',
-        path: '/api/campaigns',
+        path: '/api/campaigns?page_size=200',
       })) as IDataObject;
+      return (page.items ?? page) as IDataObject;
+    }
     case 'get':
       return (await quicklyRequest.call(ctx, credentials, {
         method: 'GET',

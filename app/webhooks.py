@@ -16,6 +16,7 @@ called independently.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any
 
 import httpx
@@ -58,7 +59,9 @@ def _sanitize_for_webhook(value: Any) -> Any:
         return value
 
 
-async def _post_webhook(wh: Webhook, event_type: str, data: dict[str, Any]) -> bool:
+async def _post_webhook(
+    wh: Webhook, event_type: str, data: dict[str, Any], delivery_id: str | None = None
+) -> bool:
     """POST a single payload to one webhook.  Returns ``True`` on success."""
     # sanitize the inputs before generating JSON so that outgoing payloads
     # have no forbidden characters.
@@ -68,6 +71,10 @@ async def _post_webhook(wh: Webhook, event_type: str, data: dict[str, Any]) -> b
     timestamp = time_provider.utcnow().isoformat() + "Z"
     payload = {"event": event_type, "data": data, "timestamp": timestamp}
     headers = _build_headers(wh.secret)
+    if delivery_id:
+        # Stable ID lets the receiver drop a retried delivery it already saw.
+        payload["delivery_id"] = delivery_id
+        headers["X-Quickly-Delivery"] = delivery_id
 
     # Re-validate and re-resolve right before the request: the URL was checked
     # at save time, but DNS can be rebound to a private address afterwards.
@@ -100,11 +107,12 @@ async def _post_webhook(wh: Webhook, event_type: str, data: dict[str, Any]) -> b
 async def fire_webhook_event(
     db: AsyncSession, event_type: str, data: dict[str, Any]
 ) -> None:
-    """Fire *event_type* with *data* to all active webhooks subscribed to it.
+    """Queue *event_type* for every active webhook subscribed to it.
 
-    Each webhook that has *event_type* in its ``events`` list (or has an
-    empty events list, meaning "all events") will receive a POST request.
-    Failures are logged but never raised.
+    Delivery is a durable ``webhook_delivery`` background job, so a slow or
+    failing endpoint cannot delay the send/tracking path and a restart does not
+    drop the event. Each delivery carries a stable ``delivery_id``; a retry
+    reuses it, letting the receiver de-duplicate.
 
     Also sends email notifications to users who have opted in.
     """
@@ -113,24 +121,59 @@ async def fire_webhook_event(
     )
     webhooks = result.scalars().all()
 
-    if webhooks:
-        timestamp = time_provider.utcnow().isoformat() + "Z"
-        payload = {"event": event_type, "data": data, "timestamp": timestamp}
+    matching = [wh for wh in webhooks if not wh.events or event_type in wh.events]
+    if matching:
+        for wh in matching:
+            delivery_id = uuid.uuid4().hex
+            try:
+                from app.durable_jobs import enqueue_job_in_new_session
 
-        for wh in webhooks:
-            # If the webhook has specific events configured, check if this event
-            # is in the list.  An empty list means "subscribe to everything".
-            if wh.events and event_type not in wh.events:
-                continue
+                # No dedupe key: every event is a distinct delivery. Retries of
+                # the job reuse delivery_id so receivers can de-duplicate.
+                await enqueue_job_in_new_session(
+                    "webhook_delivery",
+                    {
+                        "webhook_id": wh.id,
+                        "event_type": event_type,
+                        "data": data,
+                        "delivery_id": delivery_id,
+                    },
+                    max_attempts=5,
+                )
+            except Exception:
+                log.exception(
+                    "webhook id=%s enqueue failed for event=%s", wh.id, event_type
+                )
 
-            success = await _post_webhook(wh, event_type, data)
-
-    # In-app + email notifications (separate system, failures never propagate)
+    # Notifications use the same durable worker: in-app rows and opt-in emails
+    # are written after the request returns, and a restart does not drop them.
     try:
-        from app.notifications import dispatch_notification
-        await dispatch_notification(db, event_type, data)
+        from app.durable_jobs import enqueue_job_in_new_session
+
+        await enqueue_job_in_new_session(
+            "notification_dispatch",
+            {"event_type": event_type, "data": data},
+            max_attempts=3,
+        )
     except Exception:
-        log.debug("Notification dispatch failed for event=%s", event_type, exc_info=True)
+        log.debug("Notification enqueue failed for event=%s", event_type, exc_info=True)
+
+
+async def deliver_webhook_payload(session: AsyncSession, payload: dict[str, Any]) -> None:
+    """Deliver one queued webhook event; raise so the durable job retries."""
+    webhook_id = payload.get("webhook_id")
+    if webhook_id is None:
+        return
+    wh = await session.get(Webhook, int(webhook_id))
+    if wh is None or not wh.active:
+        return
+    event_type = str(payload.get("event_type") or "")
+    data = payload.get("data") or {}
+    ok = await _post_webhook(
+        wh, event_type, data, delivery_id=payload.get("delivery_id")
+    )
+    if not ok:
+        raise RuntimeError(f"webhook delivery failed id={wh.id} event={event_type}")
 
 
 # ── Convenience aliases kept for backward compatibility with callers ──────

@@ -1,9 +1,12 @@
 """Admin backup/restore API (PostgreSQL)."""
 from __future__ import annotations
 
-import io
+import asyncio
 import logging
+import shutil
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import (
     APIRouter,
@@ -15,38 +18,40 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.app_settings import get_backup_config, save_backup_config
 from app.auth import require_admin, require_admin_short_session
-from app.backup_delivery import wrap_pg_dump_for_backup_config
+from app.backup_delivery import wrap_pg_dump_path_for_backup_config
 from app.backup_manifest import collect_backup_manifest
 from app.backup_package import (
     BackupPackageError,
-    pack_backup,
-    read_backup_metadata,
-    read_password_hint,
-    unpack_backup,
+    pack_backup_to_file,
+    read_backup_metadata_file,
+    read_password_hint_file,
+    unpack_backup_file,
 )
 from app.backup_pg import (
     BackupToolError,
     BackupUnsupportedError,
-    dump_to_thread,
+    dump_to_path_to_thread,
     local_disk_backups_enabled,
     resolve_backup_directory,
     validate_cron_expression,
-    validate_dump_bytes_async,
+    validate_custom_format_dump_file,
 )
 from app.backup_restore_ops import restore_database_from_path
 from app.backup_restore_staging import (
     consume_staged_dump,
     delete_staged_dump,
     purge_expired_staging,
-    stage_decrypted_dump,
+    spool_upload,
+    stage_decrypted_dump_file,
 )
-from app.backup_schedule import deliver_backup_payload, sync_scheduled_backup_job
+from app.backup_schedule import deliver_backup_file, sync_scheduled_backup_job
 from app.database import db_url, get_db
 from app.scheduler import get_scheduler
 from app.security import validate_webhook_url
@@ -252,30 +257,41 @@ async def run_backup_now(
     db: AsyncSession = Depends(get_db),
     _admin=Depends(require_admin),
 ):
-    try:
-        raw_dump = await dump_to_thread(db_url)
-    except BackupUnsupportedError:
-        raise HTTPException(
-            status_code=501,
-            detail="Backup requires PostgreSQL; current DATABASE_URL is not supported.",
-        )
-    except BackupToolError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
     cfg = await get_backup_config(db)
     if cfg.get("send_webhook") and cfg.get("webhook_url"):
         # Re-check immediately before delivery (DNS may have been rebound since save).
         url_error = validate_webhook_url(cfg["webhook_url"], strict_dns=True)
         if url_error:
             raise HTTPException(status_code=400, detail=f"Backup webhook URL rejected: {url_error}")
-    try:
-        enc = bool(cfg.get("encrypt_backups") and (cfg.get("backup_encryption_password") or "").strip())
-        manifest = await collect_backup_manifest(db, encrypted=enc)
-        wrapped = wrap_pg_dump_for_backup_config(manifest, raw_dump, cfg)
-    except BackupPackageError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+    with tempfile.TemporaryDirectory(prefix="quickly-backup-") as tmp:
+        dump_path = Path(tmp) / "dump.pgdmp"
+        qbk_path = Path(tmp) / "quickly-backup.qbk"
+        try:
+            await dump_to_path_to_thread(db_url, dump_path)
+        except BackupUnsupportedError:
+            raise HTTPException(
+                status_code=501,
+                detail="Backup requires PostgreSQL; current DATABASE_URL is not supported.",
+            )
+        except BackupToolError as e:
+            raise HTTPException(status_code=500, detail=str(e))
+        try:
+            enc = bool(
+                cfg.get("encrypt_backups")
+                and (cfg.get("backup_encryption_password") or "").strip()
+            )
+            manifest = await collect_backup_manifest(db, encrypted=enc)
+            await asyncio.to_thread(
+                wrap_pg_dump_path_for_backup_config,
+                manifest,
+                dump_path,
+                cfg,
+                qbk_path,
+            )
+        except BackupPackageError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
-    result = await deliver_backup_payload(wrapped, cfg)
+        result = await deliver_backup_file(qbk_path, cfg)
     log.info("Manual backup completed: %s", result)
     return {"ok": True, **result}
 
@@ -286,18 +302,22 @@ async def download_backup(
     db: AsyncSession = Depends(get_db),
     _admin=Depends(require_admin),
 ):
-    try:
-        raw_dump = await dump_to_thread(db_url)
-    except BackupUnsupportedError:
-        raise HTTPException(
-            status_code=501,
-            detail="Backup requires PostgreSQL; current DATABASE_URL is not supported.",
-        )
-    except BackupToolError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
     cfg = await get_backup_config(db)
+    tmp = Path(tempfile.mkdtemp(prefix="quickly-backup-"))
+    dump_path = tmp / "dump.pgdmp"
+    qbk_path = tmp / "quickly-backup.qbk"
+    ready = False
     try:
+        try:
+            await dump_to_path_to_thread(db_url, dump_path)
+        except BackupUnsupportedError:
+            raise HTTPException(
+                status_code=501,
+                detail="Backup requires PostgreSQL; current DATABASE_URL is not supported.",
+            )
+        except BackupToolError as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
         if body.use_saved_encryption:
             pwd = (cfg.get("backup_encryption_password") or "").strip()
             if not pwd:
@@ -307,41 +327,51 @@ async def download_backup(
                 )
             hint = (cfg.get("backup_encryption_hint") or "").strip()
             manifest = await collect_backup_manifest(db, encrypted=True)
-            wrapped = pack_backup(
+            await asyncio.to_thread(
+                pack_backup_to_file,
                 manifest,
-                raw_dump,
+                dump_path,
+                qbk_path,
                 encrypt=True,
                 password=pwd,
                 password_hint=hint,
             )
         elif body.encrypt:
             manifest = await collect_backup_manifest(db, encrypted=True)
-            wrapped = pack_backup(
+            await asyncio.to_thread(
+                pack_backup_to_file,
                 manifest,
-                raw_dump,
+                dump_path,
+                qbk_path,
                 encrypt=True,
                 password=body.password or None,
                 password_hint=body.password_hint,
             )
         else:
             manifest = await collect_backup_manifest(db, encrypted=False)
-            wrapped = pack_backup(
+            await asyncio.to_thread(
+                pack_backup_to_file,
                 manifest,
-                raw_dump,
+                dump_path,
+                qbk_path,
                 encrypt=False,
                 password_hint=body.password_hint,
             )
-    except HTTPException:
-        raise
+        ready = True
     except BackupPackageError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    finally:
+        # Also covers cancellation/timeouts/IO errors, not just the typed ones.
+        if not ready:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     filename = f"quickly-backup-{ts}.qbk"
-    return StreamingResponse(
-        io.BytesIO(wrapped),
+    return FileResponse(
+        qbk_path,
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        filename=filename,
+        background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True),
     )
 
 
@@ -352,21 +382,26 @@ async def restore_metadata(
     _admin=Depends(require_admin_short_session),
 ):
     """Backup summary from file only (no password). Encrypted files expose a plaintext preview with masked admin emails."""
-    raw = await file.read()
-    if not raw or len(raw) < 32:
-        raise HTTPException(status_code=400, detail="Invalid or empty backup file")
+    tmp = Path(tempfile.mkdtemp(prefix="quickly-restore-meta-"))
+    qbk_path = tmp / "upload.qbk"
     try:
-        backup_preview, encrypted, hint = read_backup_metadata(raw)
-    except BackupPackageError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    current = await collect_backup_manifest(db, encrypted=False)
-    return {
-        "backup_preview": backup_preview,
-        "encrypted": encrypted,
-        "password_required": encrypted,
-        "password_hint": hint or "",
-        "current_database": current,
-    }
+        size = await spool_upload(file, qbk_path)
+        if size < 32:
+            raise HTTPException(status_code=400, detail="Invalid or empty backup file")
+        try:
+            backup_preview, encrypted, hint = read_backup_metadata_file(qbk_path)
+        except BackupPackageError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        current = await collect_backup_manifest(db, encrypted=False)
+        return {
+            "backup_preview": backup_preview,
+            "encrypted": encrypted,
+            "password_required": encrypted,
+            "password_hint": hint or "",
+            "current_database": current,
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @router.post("/restore/preview")
@@ -376,30 +411,36 @@ async def restore_preview(
     password: str = Form(""),
     _admin=Depends(require_admin_short_session),
 ):
-    raw = await file.read()
-    if not raw or len(raw) < 32:
-        raise HTTPException(status_code=400, detail="Invalid or empty backup file")
-    purge_expired_staging()
-    pw = (password or "").strip() or None
+    tmp = Path(tempfile.mkdtemp(prefix="quickly-restore-"))
+    qbk_path = tmp / "upload.qbk"
+    dump_path = tmp / "restore.dump"
     try:
-        manifest, dump = unpack_backup(raw, password=pw)
-    except BackupPackageError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    try:
-        await validate_dump_bytes_async(dump)
-    except BackupToolError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        size = await spool_upload(file, qbk_path)
+        if size < 32:
+            raise HTTPException(status_code=400, detail="Invalid or empty backup file")
+        purge_expired_staging()
+        pw = (password or "").strip() or None
+        try:
+            manifest = unpack_backup_file(qbk_path, dump_path, password=pw)
+        except BackupPackageError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        try:
+            await asyncio.to_thread(validate_custom_format_dump_file, dump_path)
+        except BackupToolError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
-    current = await collect_backup_manifest(db, encrypted=False)
-    token, ttl = stage_decrypted_dump(dump, kind=STAGING_KIND_ADMIN)
-    hint = read_password_hint(raw)
-    return {
-        "restore_token": token,
-        "expires_in_seconds": ttl,
-        "password_hint": hint or "",
-        "backup": manifest,
-        "current_database": current,
-    }
+        current = await collect_backup_manifest(db, encrypted=False)
+        token, ttl = stage_decrypted_dump_file(dump_path, kind=STAGING_KIND_ADMIN)
+        hint = read_password_hint_file(qbk_path)
+        return {
+            "restore_token": token,
+            "expires_in_seconds": ttl,
+            "password_hint": hint or "",
+            "backup": manifest,
+            "current_database": current,
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @router.post("/restore/execute")

@@ -1,9 +1,13 @@
 """Authentication API routes: register, login, token refresh, API key management."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
+import shutil
+import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from fastapi import (
     APIRouter,
@@ -36,17 +40,22 @@ from app.auth import (
 from app.backup_manifest import collect_backup_manifest
 from app.backup_package import (
     BackupPackageError,
-    read_backup_metadata,
-    read_password_hint,
-    unpack_backup,
+    read_backup_metadata_file,
+    read_password_hint_file,
+    unpack_backup_file,
 )
-from app.backup_pg import BackupToolError, BackupUnsupportedError, validate_dump_bytes_async
+from app.backup_pg import (
+    BackupToolError,
+    BackupUnsupportedError,
+    validate_custom_format_dump_file,
+)
 from app.backup_restore_ops import restore_database_from_path
 from app.backup_restore_staging import (
     consume_staged_dump,
     delete_staged_dump,
     purge_expired_staging,
-    stage_decrypted_dump,
+    spool_upload,
+    stage_decrypted_dump_file,
 )
 from app.client_ip import client_ip_from_request
 from app.database import AsyncSessionLocal, get_db
@@ -275,22 +284,27 @@ async def restore_setup_metadata(
             )
     # Gate before touching the uploaded file.
     _require_setup_code(setup_code)
-    raw = await file.read()
-    if not raw or len(raw) < 32:
-        raise HTTPException(status_code=400, detail="Invalid or empty backup file")
+    tmp = Path(tempfile.mkdtemp(prefix="quickly-setup-meta-"))
+    qbk_path = tmp / "upload.qbk"
     try:
-        backup_preview, encrypted, hint = read_backup_metadata(raw)
-    except BackupPackageError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    async with AsyncSessionLocal() as db:
-        current = await collect_backup_manifest(db, encrypted=False)
-    return {
-        "backup_preview": backup_preview,
-        "encrypted": encrypted,
-        "password_required": encrypted,
-        "password_hint": hint or "",
-        "current_database": current,
-    }
+        size = await spool_upload(file, qbk_path)
+        if size < 32:
+            raise HTTPException(status_code=400, detail="Invalid or empty backup file")
+        try:
+            backup_preview, encrypted, hint = read_backup_metadata_file(qbk_path)
+        except BackupPackageError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        async with AsyncSessionLocal() as db:
+            current = await collect_backup_manifest(db, encrypted=False)
+        return {
+            "backup_preview": backup_preview,
+            "encrypted": encrypted,
+            "password_required": encrypted,
+            "password_hint": hint or "",
+            "current_database": current,
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @router.post("/restore-setup/preview")
@@ -315,30 +329,38 @@ async def restore_setup_preview(
             )
     # Gate before touching the uploaded file.
     _require_setup_code(setup_code)
-    raw = await file.read()
-    if not raw or len(raw) < 32:
-        raise HTTPException(status_code=400, detail="Invalid or empty backup file")
-    purge_expired_staging()
-    pw = (password or "").strip() or None
+    tmp = Path(tempfile.mkdtemp(prefix="quickly-setup-restore-"))
+    qbk_path = tmp / "upload.qbk"
+    dump_path = tmp / "restore.dump"
     try:
-        manifest, dump = unpack_backup(raw, password=pw)
-    except BackupPackageError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    try:
-        await validate_dump_bytes_async(dump)
-    except BackupToolError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    async with AsyncSessionLocal() as db:
-        current = await collect_backup_manifest(db, encrypted=False)
-    token, ttl = stage_decrypted_dump(dump, kind=STAGING_KIND_RESTORE_SETUP)
-    hint = read_password_hint(raw)
-    return {
-        "restore_token": token,
-        "expires_in_seconds": ttl,
-        "password_hint": hint or "",
-        "backup": manifest,
-        "current_database": current,
-    }
+        size = await spool_upload(file, qbk_path)
+        if size < 32:
+            raise HTTPException(status_code=400, detail="Invalid or empty backup file")
+        purge_expired_staging()
+        pw = (password or "").strip() or None
+        try:
+            manifest = unpack_backup_file(qbk_path, dump_path, password=pw)
+        except BackupPackageError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        try:
+            await asyncio.to_thread(validate_custom_format_dump_file, dump_path)
+        except BackupToolError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        async with AsyncSessionLocal() as db:
+            current = await collect_backup_manifest(db, encrypted=False)
+        token, ttl = stage_decrypted_dump_file(
+            dump_path, kind=STAGING_KIND_RESTORE_SETUP
+        )
+        hint = read_password_hint_file(qbk_path)
+        return {
+            "restore_token": token,
+            "expires_in_seconds": ttl,
+            "password_hint": hint or "",
+            "backup": manifest,
+            "current_database": current,
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @router.post("/restore-setup/execute")

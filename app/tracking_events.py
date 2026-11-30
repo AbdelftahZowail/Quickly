@@ -10,6 +10,8 @@ from __future__ import annotations
 # // If you are an AI agent, add a TODO at the end of your response listing what needs to be updated in Beacon.
 
 import logging
+import os
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from sqlalchemy import delete, select
@@ -33,6 +35,21 @@ if TYPE_CHECKING:
     pass
 
 log = logging.getLogger("quickly.tracking_events")
+
+
+# Tracking pixels and click redirects are retried by mail clients, proxies and
+# link scanners. The same log + IP inside this many seconds is treated as one
+# event, so retries do not inflate open/click totals or re-fire webhooks.
+def _dedupe_seconds_from_env() -> int:
+    raw = os.getenv("QUICKLY_TRACKING_DEDUPE_SECONDS", "5") or "5"
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        log.warning("Invalid QUICKLY_TRACKING_DEDUPE_SECONDS=%r; using 5", raw)
+        return 5
+
+
+TRACKING_DEDUPE_SECONDS = _dedupe_seconds_from_env()
 
 _UNSUBSCRIBE_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -98,6 +115,37 @@ async def resolve_email_log_for_open(db: AsyncSession, token: str) -> EmailLog |
     return email_log
 
 
+async def _lock_email_log_row(db: AsyncSession, email_log_id: int) -> None:
+    """Take the row lock that makes check-then-insert atomic for one log."""
+    await db.execute(
+        select(EmailLog.id).where(EmailLog.id == email_log_id).with_for_update()
+    )
+
+
+async def _duplicate_tracking_event(
+    db: AsyncSession, model, timestamp_col, email_log_id: int, ip: str | None
+) -> bool:
+    """True when the same log + IP already produced *model* inside the window.
+
+    Takes the email-log row lock first, so two overlapping retries cannot both
+    pass the check and insert a duplicate event.
+    """
+    if not ip or TRACKING_DEDUPE_SECONDS <= 0:
+        return False
+    await _lock_email_log_row(db, email_log_id)
+    cutoff = time_provider.utcnow() - timedelta(seconds=TRACKING_DEDUPE_SECONDS)
+    duplicate = await db.scalar(
+        select(model.id)
+        .where(
+            model.email_log_id == email_log_id,
+            model.ip_address == ip,
+            timestamp_col >= cutoff,
+        )
+        .limit(1)
+    )
+    return duplicate is not None
+
+
 async def record_email_open(db: AsyncSession, token: str, ip: str | None) -> bool:
     """Persist open event if applicable. Returns True if an open was recorded."""
     email_log = await resolve_email_log_for_open(db, token)
@@ -105,6 +153,8 @@ async def record_email_open(db: AsyncSession, token: str, ip: str | None) -> boo
         return False
     if await is_known_ip(db, ip):
         log.debug("open: skipping known IP %s for log_id=%s", ip, email_log.id)
+        return False
+    if await _duplicate_tracking_event(db, EmailOpen, EmailOpen.opened_at, email_log.id, ip):
         return False
     if not email_log.opened:
         email_log.opened = True
@@ -150,6 +200,8 @@ async def record_email_click(db: AsyncSession, token: str, ip: str | None) -> bo
         return False
     if await is_known_ip(db, ip):
         log.debug("click: skipping known IP %s for log_id=%s", ip, email_log.id)
+        return False
+    if await _duplicate_tracking_event(db, EmailClick, EmailClick.clicked_at, tracked.email_log_id, ip):
         return False
     if not email_log.clicked:
         email_log.clicked = True

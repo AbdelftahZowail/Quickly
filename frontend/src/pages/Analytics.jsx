@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { Link } from 'react-router-dom';
-import { api, apiCache } from '../api';
+import { api } from '../api';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import DatePicker from '../components/ui/DatePicker';
@@ -15,6 +15,8 @@ import {
   Legend,
   CartesianGrid,
 } from 'recharts';
+
+const BOARD_PAGE_SIZE = 50;
 
 // Fill every day in [start, end] with zeros where no data exists
 function fillDateRange(dataMap, startDate, endDate) {
@@ -53,12 +55,17 @@ function buildPresets(serverToday) {
 }
 
 export default function Analytics() {
-  const [campaigns, setCampaigns] = useState(() => apiCache.get('/campaigns') || []);
-  // current dropdown choice and list of selected campaign ids
-  const [currentChoice, setCurrentChoice] = useState('');
-  const [selectedIds, setSelectedIds] = useState([]);
+  // campaigns picked for the chart/KPIs (ids as strings, like the chips below)
+  const [selected, setSelected] = useState([]);
+  const [campaignQuery, setCampaignQuery] = useState('');
+  const [options, setOptions] = useState([]);
   const [error, setError] = useState(null);
-  const [analyticsData, setAnalyticsData] = useState([]);
+  const [summary, setSummary] = useState([]);
+  const [board, setBoard] = useState({ items: [], total: 0, page: 1, page_size: BOARD_PAGE_SIZE });
+  const [boardPage, setBoardPage] = useState(1);
+  const [boardSort, setBoardSort] = useState('sent');
+  const [boardSearch, setBoardSearch] = useState('');
+  const [boardQuery, setBoardQuery] = useState('');
   const [serverToday, setServerToday] = useState(null);
 
   const [presets, setPresets] = useState(() => buildPresets(new Date()));
@@ -82,14 +89,13 @@ export default function Analytics() {
   const activeChartIdxRef = useRef(null);
   const chartContainerRef = useRef(null);
 
+  const selectedIds = useMemo(() => selected.map(c => String(c.id)), [selected]);
+  const selectedKey = selectedIds.join(',');
+
   useEffect(() => {
     (async () => {
       try {
-        const [camps, offsetData] = await Promise.all([
-          api.get('/campaigns'),
-          api.get('/settings/time-offset').catch(() => ({ time_offset_days: 0 })),
-        ]);
-        setCampaigns(camps);
+        const offsetData = await api.get('/settings/time-offset').catch(() => ({ time_offset_days: 0 }));
         // compute server today using offset
         const off = parseInt(offsetData.time_offset_days || 0, 10);
         const t = new Date();
@@ -108,15 +114,57 @@ export default function Analytics() {
     })();
   }, []);
 
-  // Re-fetch analytics data whenever the date range or campaign selection changes
+  // Campaign picker: server-side search keeps the option list bounded.
   useEffect(() => {
-    if (!startDate || !endDate) return;
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams({ limit: '20' });
+      if (campaignQuery.trim()) params.set('search', campaignQuery.trim());
+      api.get(`/campaigns/options?${params}`)
+        .then(rows => setOptions(rows))
+        .catch(() => setOptions([]));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [campaignQuery]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => { setBoardQuery(boardSearch.trim()); setBoardPage(1); }, 250);
+    return () => clearTimeout(timer);
+  }, [boardSearch]);
+
+  // Chart/KPI data: one row per day, aggregated in SQL.
+  useEffect(() => {
+    if (!startDate || !endDate) return undefined;
+    const controller = new AbortController();
     const params = new URLSearchParams({ start_date: startDate, end_date: endDate });
-    if (selectedIds.length) selectedIds.forEach(id => params.append('campaign_id', id));
-    api.get(`/analytics/daily?${params}`)
-      .then(data => setAnalyticsData(data))
-      .catch(() => setAnalyticsData([]));
-  }, [startDate, endDate, selectedIds]);
+    selectedIds.forEach(id => params.append('campaign_id', id));
+    api.get(`/analytics/summary?${params}`, { signal: controller.signal })
+      .then(rows => { if (!controller.signal.aborted) setSummary(rows); })
+      .catch(e => { if (e.name !== 'AbortError') setSummary([]); });
+    return () => controller.abort();
+  }, [startDate, endDate, selectedKey]);
+
+  // Campaign table: paginated server-side, so the payload is bounded.
+  useEffect(() => {
+    if (!startDate || !endDate) return undefined;
+    const controller = new AbortController();
+    const params = new URLSearchParams({
+      start_date: startDate,
+      end_date: endDate,
+      page: String(boardPage),
+      page_size: String(BOARD_PAGE_SIZE),
+      sort: boardSort,
+    });
+    if (boardQuery) params.set('search', boardQuery);
+    selectedIds.forEach(id => params.append('campaign_id', id));
+    api.get(`/analytics/campaigns?${params}`, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setBoard(data); })
+      .catch(e => {
+        if (e.name !== 'AbortError') {
+          setBoard({ items: [], total: 0, page: 1, page_size: BOARD_PAGE_SIZE });
+        }
+      });
+    return () => controller.abort();
+  }, [startDate, endDate, selectedKey, boardPage, boardSort, boardQuery]);
 
   const applyPreset = (preset) => {
     setActivePreset(preset.label);
@@ -124,34 +172,10 @@ export default function Analytics() {
     setEndDate(preset.end);
   };
 
-  const filtered = selectedIds.length
-    ? campaigns.filter(c => selectedIds.includes(String(c.id)))
-    : campaigns;
-
-  // compute aggregated stats for open/click rates (used to approximate uniques)
-  const totalSentForRates = filtered.reduce((acc,c)=>acc + ((c.stats?.emails_sent)||0),0);
-  const totalOpened = filtered.reduce((acc,c)=>acc + ((c.stats?.open_rate||0) * ((c.stats?.emails_sent)||0)),0);
-  const totalClicked = filtered.reduce((acc,c)=>acc + ((c.stats?.click_rate||0) * ((c.stats?.emails_sent)||0)),0);
-  const openRateAll = totalSentForRates>0 ? Math.round((totalOpened/totalSentForRates)*100) : 0;
-  const clickRateAll = totalSentForRates>0 ? Math.round((totalClicked/totalSentForRates)*100) : 0;
-
-  // per-campaign range stats from server-aggregated daily data
-  const filteredStatsByCampaign = useMemo(() => {
-    const map = {};
-    analyticsData.forEach(row => {
-      const cid = String(row.campaign_id);
-      if (!map[cid]) map[cid] = { sent: 0, replies: 0, totalOpens: 0, totalClicks: 0, uniqueLeads: 0 };
-      map[cid].sent += row.sent;
-      map[cid].replies += row.total_replies;
-      map[cid].totalOpens += row.total_opens;
-      map[cid].totalClicks += row.total_clicks;
-    });
-    return map;
-  }, [analyticsData]);
-  // aggregate server-side daily rows across campaigns for the chart
+  // aggregate server-side daily rows for the chart
   const chartData = useMemo(() => {
     const dailyMap = {};
-    analyticsData.forEach(row => {
+    summary.forEach(row => {
       const d = row.date;
       if (!dailyMap[d]) {
         dailyMap[d] = { date: d, sent: 0, totalOpens: 0, uniqueOpens: 0, totalReplies: 0, totalClicks: 0, uniqueClicks: 0 };
@@ -164,7 +188,7 @@ export default function Analytics() {
       dailyMap[d].uniqueClicks+= row.unique_clicks;
     });
     return fillDateRange(dailyMap, startDate, endDate);
-  }, [analyticsData, startDate, endDate]);
+  }, [summary, startDate, endDate]);
 
   // series metadata for chart and legend
   const seriesList = [
@@ -232,9 +256,7 @@ export default function Analytics() {
   const rangeSent = chartData.reduce((a,d)=>a+d.sent,0);
   const rangeReplies = chartData.reduce((a,d)=>a+d.totalReplies,0);
   const rangeClicks = chartData.reduce((a,d)=>a+d.totalClicks,0);
-  const totalRepliesFromStats = filtered.reduce((a,c)=>a+(c.stats?.replies||0),0);
-  const totalSentFromStats = filtered.reduce((a,c)=>a+(c.stats?.emails_sent||0),0);
-  const replyRateRange = totalSentFromStats > 0 ? Math.round((totalRepliesFromStats / totalSentFromStats) * 100) : 0;
+  const replyRateRange = rangeSent > 0 ? Math.round((rangeReplies / rangeSent) * 100) : 0;
   const clickRateRange = rangeSent > 0 ? Math.round((rangeClicks / rangeSent) * 100) : 0;
 
   // Format x-axis dates short
@@ -243,6 +265,8 @@ export default function Analytics() {
     const parts = d.split('-');
     return `${parseInt(parts[1])}/${parseInt(parts[2])}`;
   };
+
+  const boardLastPage = Math.max(1, Math.ceil(board.total / BOARD_PAGE_SIZE));
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto p-8 space-y-6">
@@ -343,131 +367,153 @@ export default function Analytics() {
       </Card>
       <div className="flex flex-col lg:flex-row items-start lg:items-center gap-4">
         <div className="flex-1">
-          <label htmlFor="campaign-select" className="sr-only">Campaigns</label>
+          <label htmlFor="campaign-search" className="sr-only">Campaigns</label>
           <div className="flex items-center gap-2">
+            <input
+              id="campaign-search"
+              value={campaignQuery}
+              onChange={e => setCampaignQuery(e.target.value)}
+              placeholder="Search campaigns to include"
+              className="border rounded px-2 py-1 text-sm w-64"
+            />
             <select
-              id="campaign-select"
-              value={currentChoice}
-              onChange={e => setCurrentChoice(e.target.value)}
-              className="border rounded px-2 py-1"
+              value=""
+              onChange={e => {
+                const id = e.target.value;
+                const chosen = options.find(c => String(c.id) === id);
+                if (chosen && !selectedIds.includes(id)) {
+                  setSelected([...selected, { id: String(chosen.id), name: chosen.name }]);
+                  setBoardPage(1);
+                }
+                setCampaignQuery('');
+              }}
+              className="border rounded px-2 py-1 text-sm"
+              aria-label="Add campaign"
             >
               <option value="">Add a campaign…</option>
-              {campaigns
+              {options
                 .filter(c => !selectedIds.includes(String(c.id)))
                 .map(c => (
                   <option key={c.id} value={c.id}>{c.name}</option>
                 ))}
             </select>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                if (currentChoice && !selectedIds.includes(currentChoice)) {
-                  setSelectedIds([...selectedIds, currentChoice]);
-                }
-                setCurrentChoice('');
-              }}
-              disabled={!currentChoice}
-            >
-              Add
-            </Button>
           </div>
-          {selectedIds.length > 0 && (
+          {selected.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-2">
-              {selectedIds.map(id => {
-                const camp = campaigns.find(c => String(c.id) === id);
-                return (
-                  <span
-                    key={id}
-                    className="inline-flex items-center bg-gray-200 rounded-full px-2 py-0.5 text-sm"
+              {selected.map(camp => (
+                <span
+                  key={camp.id}
+                  className="inline-flex items-center bg-gray-200 rounded-full px-2 py-0.5 text-sm"
+                >
+                  {camp.name}
+                  <button
+                    className="ml-1 text-gray-500 hover:text-gray-700"
+                    onClick={() => { setSelected(selected.filter(x => x.id !== camp.id)); setBoardPage(1); }}
                   >
-                    {camp?.name || id}
-                    <button
-                      className="ml-1 text-gray-500 hover:text-gray-700"
-                      onClick={() => setSelectedIds(selectedIds.filter(x => x !== id))}
-                    >
-                      ×
-                    </button>
-                  </span>
-                );
-              })}
+                    ×
+                  </button>
+                </span>
+              ))}
             </div>
           )}
         </div>
-        {/* reply-rate bar chart removed per request */}
-        <div className="flex-1 space-y-2"></div>
+        <div className="flex items-center gap-2">
+          <input
+            value={boardSearch}
+            onChange={e => setBoardSearch(e.target.value)}
+            placeholder="Filter table"
+            className="border rounded px-2 py-1 text-sm w-48"
+            aria-label="Filter campaign table"
+          />
+          <select
+            value={boardSort}
+            onChange={e => { setBoardSort(e.target.value); setBoardPage(1); }}
+            className="border rounded px-2 py-1 text-sm"
+            aria-label="Sort campaign table"
+          >
+            <option value="sent">Most sent</option>
+            <option value="replies">Most replies</option>
+            <option value="clicks">Most clicks</option>
+            <option value="name">Name</option>
+          </select>
+        </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {board.total === 0 ? (
         <Card>
-          {campaigns.length === 0 ? (
-            'No campaigns to analyze.'
-          ) : (
-            'No matching campaigns.'
-          )}
+          No campaign activity in this range.
         </Card>
       ) : (
-        <Card className="overflow-auto">
-          <table className="w-full table-auto border-collapse">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th className="text-center">Leads</th>
-                <th className="text-center">Sent</th>
-                <th className="text-center">Pending</th>
-                <th className="text-center">Progress</th>
-                <th className="text-center">Replies</th>
-                <th className="text-center">Reply Rate</th>
-                <th className="text-center">Open Rate</th>
-                <th className="text-center">Click Rate</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map(c => {
-                const allTimeStats = c.stats || {};
-                const rStats = filteredStatsByCampaign[String(c.id)] || {};
-                const sent = rStats.sent || 0;
-                const leads = rStats.uniqueLeads || 0;
-                const replies = rStats.replies || 0;
-                const openRate = sent > 0 ? Math.round((rStats.totalOpens || 0) / sent * 100) : 0;
-                const replyRate = sent > 0 ? Math.round(replies / sent * 100) : 0;
-                const clickRate = sent > 0 ? Math.round((rStats.totalClicks || 0) / sent * 100) : 0;
-                // progress is all-time (scheduled vs sent) — no range equivalent
-                const allTimeSent = allTimeStats.emails_sent || 0;
-                const scheduled = allTimeStats.scheduled || 0;
-                const denom = allTimeSent + scheduled;
-                const progress = denom > 0 ? Math.round((allTimeSent / denom) * 100) : 0;
-                return (
-                  <tr key={c.id} className="hover:bg-gray-50">
-                    <td className="py-2">
-                      <Link to={`/campaigns/${c.id}#analytics`} className="text-teal-500">
-                        {c.name}
-                      </Link>
-                    </td>
-                    <td className="py-2 text-center font-mono">{leads}</td>
-                    <td className="py-2 text-center font-mono">{sent}</td>
-                    <td className="py-2 text-center font-mono">{scheduled}</td>
-                    <td className="py-2 text-center">
-                      <div className="bg-gray-200 h-2 rounded overflow-hidden mx-auto w-32">
-                        <div className="bg-teal-500 h-2" style={{width: `${progress}%`}} />
-                      </div>
-                      <div className="text-xs mt-1">{progress}%</div>
-                    </td>
-                    <td className="py-2 text-center font-mono">{replies}</td>
-                    <td className="py-2 text-center">
-                      <div className="bg-gray-200 h-2 rounded overflow-hidden mx-auto w-24">
-                        <div className="bg-teal-500 h-2" style={{width: `${replyRate}%`}} />
-                      </div>
-                      <div className="text-xs mt-1">{replyRate}%</div>
-                    </td>
-                    <td className="py-2 text-center">{openRate}%</td>
-                    <td className="py-2 text-center">{clickRate}%</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </Card>
+        <>
+          <Card className="overflow-auto">
+            <table className="w-full table-auto border-collapse">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th className="text-center">Leads</th>
+                  <th className="text-center">Sent</th>
+                  <th className="text-center">Pending</th>
+                  <th className="text-center">Progress</th>
+                  <th className="text-center">Replies</th>
+                  <th className="text-center">Reply Rate</th>
+                  <th className="text-center">Open Rate</th>
+                  <th className="text-center">Click Rate</th>
+                </tr>
+              </thead>
+              <tbody>
+                {board.items.map(c => {
+                  const sent = c.sent || 0;
+                  const denom = (c.all_time_sent || 0) + (c.pending || 0);
+                  const progress = denom > 0 ? Math.round(((c.all_time_sent || 0) / denom) * 100) : 0;
+                  const replyRate = sent > 0 ? Math.round((c.replies || 0) / sent * 100) : 0;
+                  const openRate = sent > 0 ? Math.round((c.total_opens || 0) / sent * 100) : 0;
+                  const clickRate = sent > 0 ? Math.round((c.total_clicks || 0) / sent * 100) : 0;
+                  return (
+                    <tr key={c.campaign_id} className="hover:bg-gray-50">
+                      <td className="py-2">
+                        <Link to={`/campaigns/${c.campaign_id}#analytics`} className="text-teal-500">
+                          {c.campaign_name}
+                        </Link>
+                      </td>
+                      <td className="py-2 text-center font-mono">{c.leads || 0}</td>
+                      <td className="py-2 text-center font-mono">{sent}</td>
+                      <td className="py-2 text-center font-mono">{c.pending || 0}</td>
+                      <td className="py-2 text-center">
+                        <div className="bg-gray-200 h-2 rounded overflow-hidden mx-auto w-32">
+                          <div className="bg-teal-500 h-2" style={{width: `${progress}%`}} />
+                        </div>
+                        <div className="text-xs mt-1">{progress}%</div>
+                      </td>
+                      <td className="py-2 text-center font-mono">{c.replies || 0}</td>
+                      <td className="py-2 text-center">
+                        <div className="bg-gray-200 h-2 rounded overflow-hidden mx-auto w-24">
+                          <div className="bg-teal-500 h-2" style={{width: `${replyRate}%`}} />
+                        </div>
+                        <div className="text-xs mt-1">{replyRate}%</div>
+                      </td>
+                      <td className="py-2 text-center">{openRate}%</td>
+                      <td className="py-2 text-center">{clickRate}%</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </Card>
+
+          {boardLastPage > 1 && (
+            <div className="flex items-center gap-3">
+              <Button variant="outline" size="sm" disabled={boardPage <= 1} onClick={() => setBoardPage(p => Math.max(1, p - 1))}>
+                Previous
+              </Button>
+              <span className="text-sm text-gray-600">
+                {(boardPage - 1) * BOARD_PAGE_SIZE + 1}–{Math.min(boardPage * BOARD_PAGE_SIZE, board.total)} of {board.total}
+              </span>
+              <Button variant="outline" size="sm" disabled={boardPage >= boardLastPage} onClick={() => setBoardPage(p => p + 1)}>
+                Next
+              </Button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

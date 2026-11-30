@@ -157,8 +157,18 @@ async def engine():
     # TestClient(app) without the engine fixture find the tables ready.
     # (drop_all above also clears the shared in-memory SQLite used by the
     # original engine, so we need to re-populate it here.)
+    #
+    # Postgres pools bind asyncpg connections to the loop that opened them, and
+    # each test runs on its own loop.  Recycle the pool around this teardown so
+    # neither the teardown nor the next test inherits a connection from a closed
+    # loop.  In-memory SQLite must keep its pool: the pool *is* the database.
+    _recycle_pool = not str(_original_engine.url).startswith("sqlite")
+    if _recycle_pool:
+        await _original_engine.dispose()
     async with _original_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    if _recycle_pool:
+        await _original_engine.dispose()
 
 
 @pytest_asyncio.fixture

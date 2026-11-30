@@ -1,5 +1,5 @@
 import { useParams } from 'react-router-dom';
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { Fragment, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useNotify } from '../context/NotificationContext';
 import { useLoading } from '../context/LoadingContext';
 import { api, apiCache } from '../api';
@@ -51,8 +51,16 @@ export default function CampaignDetail() {
   const [leadsHasMore, setLeadsHasMore] = useState(false);
   const [leadsSearch, setLeadsSearch] = useState("");
   const LEADS_PAGE_SIZE = 100;
-  const [queueData, setQueueData] = useState(() => apiCache.get(`/campaigns/${id}/queue`) || []);
-  const [sentData, setSentData] = useState(() => apiCache.get(`/campaigns/${id}/sent`) || []);
+  const QUEUE_PAGE_SIZE = 100;
+  const [queueData, setQueueData] = useState([]);
+  const [queueTotal, setQueueTotal] = useState(0);
+  const [queuePage, setQueuePage] = useState(1);
+  const [queueHasMore, setQueueHasMore] = useState(false);
+  const [queueSummary, setQueueSummary] = useState(null);
+  const [queueSent, setQueueSent] = useState([]);
+  const [queueSentTotal, setQueueSentTotal] = useState(0);
+  const [queueSentPage, setQueueSentPage] = useState(1);
+  const [queueSentHasMore, setQueueSentHasMore] = useState(false);
   const [queueFilter, setQueueFilter] = useState(null);
   const queueRef = useRef(null);
   const [pastExpanded, setPastExpanded] = useState(false);
@@ -85,16 +93,14 @@ export default function CampaignDetail() {
   const loadAll = useCallback(async () => {
     loadingCtrl.start();
     try {
-      const [camp, ibxs, seqs, s] = await Promise.all([
+      const [camp, ibxs, seqs] = await Promise.all([
         api.get(`/campaigns/${id}`),
         api.get('/inboxes'),
         api.get(`/campaigns/${id}/sequences`),
-        api.get(`/campaigns/${id}/sent`),
       ]);
       setCampaign(camp);
       setInboxes(ibxs);
       setSequences(seqs);
-      setSentData(s);
     } catch (e) {
       setError(e.message);
       notify({ type: 'error', message: 'Failed to load campaign data' });
@@ -139,14 +145,47 @@ export default function CampaignDetail() {
     }
   }, [id]);
 
-  const loadQueue = useCallback(async () => {
+  const loadQueue = useCallback(async (page = 1) => {
     try {
-      const q = await api.get(`/campaigns/${id}/queue`);
-      setQueueData(q);
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: String(QUEUE_PAGE_SIZE),
+      });
+      if (queueFilter) params.set('lead_email', queueFilter);
+      const res = await api.get(`/campaigns/${id}/queue?${params}`);
+      setQueueData(res.items || []);
+      setQueueTotal(res.total || 0);
+      setQueuePage(res.page || page);
+      setQueueHasMore(!!res.has_more);
     } catch (e) {
       notify({ type: 'error', message: 'Failed to load campaign queue' });
     }
+  }, [id, queueFilter]);
+
+  const loadQueueSummary = useCallback(async () => {
+    try {
+      setQueueSummary(await api.get(`/campaigns/${id}/queue/summary`));
+    } catch {
+      setQueueSummary(null);
+    }
   }, [id]);
+
+  const loadQueueSent = useCallback(async (page = 1) => {
+    try {
+      const params = new URLSearchParams({
+        page: String(page),
+        page_size: String(QUEUE_PAGE_SIZE),
+      });
+      if (queueFilter) params.set('lead_email', queueFilter);
+      const res = await api.get(`/campaigns/${id}/sent/page?${params}`);
+      setQueueSent(res.items || []);
+      setQueueSentTotal(res.total || 0);
+      setQueueSentPage(res.page || page);
+      setQueueSentHasMore(!!res.has_more);
+    } catch {
+      setQueueSent([]);
+    }
+  }, [id, queueFilter]);
 
   useEffect(() => { loadAll(); }, [id]);
 
@@ -154,9 +193,11 @@ export default function CampaignDetail() {
     if (activeTab === 'leads') {
       loadLeads();
     } else if (activeTab === 'queue') {
-      loadQueue();
+      loadQueue(1);
+      loadQueueSent(1);
+      loadQueueSummary();
     }
-  }, [activeTab, loadLeads, loadQueue]);
+  }, [activeTab, loadLeads, loadQueue, loadQueueSent, loadQueueSummary]);
 
   const scheduleWaitMinutes = useMemo(() => {
     const ids = campaign?.inbox_ids;
@@ -184,10 +225,22 @@ export default function CampaignDetail() {
     return formatTimeKey(isoStr, normalizeTimeZone(campaign?.timezone), !isProduction);
   }
 
+  function queuePageNav(page, hasMore, total, onChange, noun) {
+    if (total <= QUEUE_PAGE_SIZE) return null;
+    const from = (page - 1) * QUEUE_PAGE_SIZE + 1;
+    const to = Math.min(page * QUEUE_PAGE_SIZE, total);
+    return (
+      <div className="flex items-center justify-end gap-2 pt-2 text-xs text-gray-500">
+        <span>{from.toLocaleString()}–{to.toLocaleString()} of {total.toLocaleString()} {noun}</span>
+        <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => onChange(page - 1)}>Prev</Button>
+        <Button variant="outline" size="sm" disabled={!hasMore} onClick={() => onChange(page + 1)}>Next</Button>
+      </div>
+    );
+  }
+
   function renderQueue() {
-    const filter = queueFilter;
-    const sent     = filter ? sentData.filter(s => s.lead_email === filter) : sentData;
-    const upcoming = filter ? queueData.filter(q => q.lead_email === filter) : queueData;
+    const sent     = queueSent;
+    const upcoming = queueData;
     const tz = normalizeTimeZone(campaign?.timezone);
     const today    = formatDateKey(new Date(), tz);
     const tomorrow = addDaysToDateKey(today, 1);
@@ -204,38 +257,41 @@ export default function CampaignDetail() {
               onClick={() => setPastExpanded(p => !p)}
             >
               <span className={`inline-block transition-transform ${pastExpanded ? 'rotate-90' : ''}`}>▶</span>
-              Sent ({sent.length})
+              Sent ({queueSentTotal.toLocaleString()})
             </div>
             {pastExpanded && (
-              <table className="w-full text-sm border-collapse mb-3">
-                <thead>
-                  <tr className="bg-gray-50">
-                    {['Date','Time','From','Lead','Sequence','Subject'].map(h => (
-                      <th key={h} className="px-3 py-2 text-left font-semibold text-gray-600">{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {Object.keys(sent.reduce((acc,s)=>{const d=formatDateKey(s.sent_at||s.sent_date, tz); (acc[d]=acc[d]||[]).push(s); return acc;},{})).sort()
-                    .flatMap(d => sent.filter(s=>formatDateKey(s.sent_at||s.sent_date, tz)=== d).map((s,i)=>(
-                      <tr key={s.log_id} className={`border-b ${!filter?'cursor-pointer hover:bg-gray-50':''}`}
-                        onClick={()=>!filter&&setQueueFilter(s.lead_email)}>
-                        <td className="px-3 py-1.5">{i===0?d:''}</td>
-                        <td className="px-3 py-1.5">{formatTime(s.sent_at)}</td>
-                        <td className="px-3 py-1.5 font-mono text-xs max-w-[200px] truncate" title={s.inbox_email || ''}>{s.inbox_email || '—'}</td>
-                        <td className="px-3 py-1.5 font-mono">{s.lead_email}</td>
-                        <td className="px-3 py-1.5">Seq {s.sequence_index+1}</td>
-                        <td className="px-3 py-1.5">{s.subject||''}</td>
-                      </tr>
-                    )))}
-                </tbody>
-              </table>
+              <>
+                <table className="w-full text-sm border-collapse mb-3">
+                  <thead>
+                    <tr className="bg-gray-50">
+                      {['Date','Time','From','Lead','Sequence','Subject'].map(h => (
+                        <th key={h} className="px-3 py-2 text-left font-semibold text-gray-600">{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.keys(sent.reduce((acc,s)=>{const d=formatDateKey(s.sent_at||s.sent_date, tz); (acc[d]=acc[d]||[]).push(s); return acc;},{})).sort()
+                      .flatMap(d => sent.filter(s=>formatDateKey(s.sent_at||s.sent_date, tz)=== d).map((s,i)=>(
+                        <tr key={s.log_id} className={`border-b ${!queueFilter?'cursor-pointer hover:bg-gray-50':''}`}
+                          onClick={()=>!queueFilter&&setQueueFilter(s.lead_email)}>
+                          <td className="px-3 py-1.5">{i===0?d:''}</td>
+                          <td className="px-3 py-1.5">{formatTime(s.sent_at)}</td>
+                          <td className="px-3 py-1.5 font-mono text-xs max-w-[200px] truncate" title={s.inbox_email || ''}>{s.inbox_email || '—'}</td>
+                          <td className="px-3 py-1.5 font-mono">{s.lead_email}</td>
+                          <td className="px-3 py-1.5">Seq {s.sequence_index+1}</td>
+                          <td className="px-3 py-1.5">{s.subject||''}</td>
+                        </tr>
+                      )))}
+                  </tbody>
+                </table>
+                {queuePageNav(queueSentPage, queueSentHasMore, queueSentTotal, loadQueueSent, 'sent')}
+              </>
             )}
           </>
         )}
         {upcoming.length > 0 && (
           <>
-            <div className="text-gray-600 font-semibold py-2">Upcoming ({upcoming.length} scheduled)</div>
+            <div className="text-gray-600 font-semibold py-2">Upcoming ({queueTotal.toLocaleString()} scheduled)</div>
             <table className="w-full text-sm border-collapse">
               <thead>
                 <tr className="bg-gray-50">
@@ -253,8 +309,8 @@ export default function CampaignDetail() {
                       const isPast = d < today;
                       const t = q.scheduled_date?.includes('T') ? formatTime(q.scheduled_date) : estimatedTime(q.position_in_day);
                       return (
-                        <tr key={q.slot_id} className={`border-b ${isPast?'text-gray-400':''} ${!filter?'cursor-pointer hover:bg-gray-50':''}`}
-                          onClick={()=>!filter&&setQueueFilter(q.lead_email)}>
+                        <tr key={q.slot_id} className={`border-b ${isPast?'text-gray-400':''} ${!queueFilter?'cursor-pointer hover:bg-gray-50':''}`}
+                          onClick={()=>!queueFilter&&setQueueFilter(q.lead_email)}>
                           <td className="px-3 py-1.5">
                             {i===0 ? (
                               <>
@@ -274,6 +330,7 @@ export default function CampaignDetail() {
                     }))}
               </tbody>
             </table>
+            {queuePageNav(queuePage, queueHasMore, queueTotal, loadQueue, 'slots')}
           </>
         )}
         {!upcoming.length && !sent.length && (
@@ -286,16 +343,13 @@ export default function CampaignDetail() {
   async function recalculateQueue() {
     setRecalcInProgress(true);
     try {
-      const res = await api.post(`/campaigns/${id}/recalculate-queue`);
-      if (res?.slots != null) {
-        notify({ type: 'success', message: `Queue recalculated (${res.slots} slots)` });
-        const [q, s] = await Promise.all([
-          api.get(`/campaigns/${id}/queue`),
-          api.get(`/campaigns/${id}/sent`),
-        ]);
-        setQueueData(q);
-        setSentData(s);
-      }
+      await api.post(`/campaigns/${id}/recalculate-queue`);
+      notify({ type: 'success', message: 'Queue recalculation started' });
+      setTimeout(() => {
+        loadQueue(queuePage);
+        loadQueueSent(queueSentPage);
+        loadQueueSummary();
+      }, 4000);
     } catch (e) {
       notify({ type: 'error', message: e.message });
     } finally {
@@ -370,7 +424,6 @@ export default function CampaignDetail() {
         <CampaignAnalyticsTab
           campaignId={Number(id)}
           campaign={campaign}
-          sentData={sentData}
           sequences={sequences}
           onRefresh={loadAll}
         />
@@ -390,6 +443,48 @@ export default function CampaignDetail() {
               </span>
             )}
           </div>
+          {queueSummary && (
+            <div className="bg-white rounded-lg border border-gray-200 p-4 mb-4 text-sm">
+              {queueSummary.incomplete_leads > 0 && (
+                <div className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-amber-800">
+                  {queueSummary.incomplete_leads.toLocaleString()} of {queueSummary.total_leads.toLocaleString()} leads have a follow-up scheduled without its first email. Recalculate the queue to fix it.
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-gray-600">
+                <span><span className="font-semibold text-gray-800">{queueSummary.total_slots.toLocaleString()}</span> scheduled</span>
+                {queueSummary.first_scheduled_date && queueSummary.last_scheduled_date && (
+                  <span>{queueSummary.first_scheduled_date} → {queueSummary.last_scheduled_date}</span>
+                )}
+                {queueSummary.slots_per_inbox.length > 0 && (
+                  <details className="w-full">
+                    <summary className="cursor-pointer select-none text-xs text-gray-500">Load per day and inbox</summary>
+                    <div className="mt-2 grid gap-4 md:grid-cols-2">
+                      <div className="max-h-56 overflow-y-auto">
+                        <table className="w-full text-xs">
+                          <thead><tr className="text-left text-gray-500"><th className="py-1">Day</th><th>Slots</th></tr></thead>
+                          <tbody>
+                            {queueSummary.slots_per_day.map(d => (
+                              <tr key={d.date} className="border-t border-gray-100"><td className="py-1">{d.date}</td><td>{d.count}</td></tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="max-h-56 overflow-y-auto">
+                        <table className="w-full text-xs">
+                          <thead><tr className="text-left text-gray-500"><th className="py-1">Inbox</th><th>Slots</th></tr></thead>
+                          <tbody>
+                            {queueSummary.slots_per_inbox.map(i => (
+                              <tr key={i.inbox_id} className="border-t border-gray-100"><td className="py-1 truncate max-w-[18rem]" title={i.inbox_email}>{i.inbox_email}</td><td>{i.count}</td></tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </details>
+                )}
+              </div>
+            </div>
+          )}
           <div className="bg-white rounded-lg border border-gray-200 p-4">
             {renderQueue()}
           </div>
@@ -1482,7 +1577,7 @@ const SERIES_LIST = [
   { key: 'uniqueClicks', name: 'Unique Clicks', stroke: 'rgba(236,72,153,0.8)',  fill: 'rgba(236,72,153,0.15)' },
 ];
 
-function CampaignAnalyticsTab({ campaignId, campaign, sentData = [], sequences = [], onRefresh }) {
+function CampaignAnalyticsTab({ campaignId, campaign, sequences = [], onRefresh }) {
   const notify = useNotify();
   const today = new Date();
   const localIso = (dt) => `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
@@ -1510,6 +1605,7 @@ function CampaignAnalyticsTab({ campaignId, campaign, sentData = [], sequences =
   const [startDate, setStartDate] = useState(defaultRange.start);
   const [endDate,   setEndDate]   = useState(defaultRange.end);
   const [analyticsData, setAnalyticsData] = useState([]);
+  const [rangeLeads, setRangeLeads] = useState(0);
   const [hide, setHide] = useState({
     sent: false, totalOpens: false, uniqueOpens: false,
     totalReplies: false, totalClicks: false, uniqueClicks: false,
@@ -1545,6 +1641,13 @@ function CampaignAnalyticsTab({ campaignId, campaign, sentData = [], sequences =
     api.get(`/analytics/daily?start_date=${startDate}&end_date=${endDate}&campaign_id=${campaignId}`)
       .then(data => setAnalyticsData(data))
       .catch(() => setAnalyticsData([]));
+  }, [startDate, endDate, campaignId]);
+
+  useEffect(() => {
+    if (!startDate || !endDate) return;
+    api.get(`/analytics/leads?start_date=${startDate}&end_date=${endDate}&campaign_id=${campaignId}`)
+      .then(data => setRangeLeads(data.leads || 0))
+      .catch(() => setRangeLeads(0));
   }, [startDate, endDate, campaignId]);
 
   const toggleVariant = async (seqId, variantId, enabled) => {
@@ -1634,16 +1737,6 @@ function CampaignAnalyticsTab({ campaignId, campaign, sentData = [], sequences =
       activeChartIdxRef.current = zoomRange.start + state.activeTooltipIndex;
   };
 
-  const rangeLeads   = useMemo(() => {
-    const seen = new Set();
-    sentData.forEach(e => {
-      const d = e.sent_date || (e.sent_at ? e.sent_at.slice(0,10) : '');
-      if (startDate && d < startDate) return;
-      if (endDate   && d > endDate)   return;
-      if (e.lead_id) seen.add(String(e.lead_id));
-    });
-    return seen.size;
-  }, [sentData, startDate, endDate]);
   const rangeSent    = chartData.reduce((a,d)=>a+d.sent, 0);
   const rangeOpens   = chartData.reduce((a,d)=>a+d.totalOpens, 0);
   const rangeReplies = chartData.reduce((a,d)=>a+d.totalReplies, 0);
@@ -1785,7 +1878,7 @@ function CampaignAnalyticsTab({ campaignId, campaign, sentData = [], sequences =
           )}
           {analyticsSub === 'sent' && (
             <SentEmailsPanel
-              sentData={sentData}
+              campaignId={campaignId}
               filter={sentFilter}
               onFilterChange={setSentFilter}
             />
@@ -1827,7 +1920,7 @@ function StepAnalyticsPanel({ stepStats, loading, campaignId, sequences, onToggl
             const hasVariants = step.variants && step.variants.length > 1; // >1 means default + at least one named
             const expanded = expandedSteps[step.sequence_index];
             return (
-              <>
+              <Fragment key={step.sequence_index}>
                 <tr
                   key={step.sequence_index}
                   className={`border-b border-gray-100 ${hasVariants ? 'cursor-pointer hover:bg-gray-50' : ''}`}
@@ -1905,7 +1998,7 @@ function StepAnalyticsPanel({ stepStats, loading, campaignId, sequences, onToggl
                     </td>
                   </tr>
                 ))}
-              </>
+              </Fragment>
             );
           })}
         </tbody>
@@ -1926,19 +2019,45 @@ const SENT_FILTER_OPTIONS = [
   { value: 'unsubscribed', label: 'Unsubscribed' },
 ];
 
-function SentEmailsPanel({ sentData = [], filter, onFilterChange }) {
-  const filtered = useMemo(() => {
-    switch (filter) {
-      case 'opened':      return sentData.filter(e => e.opened);
-      case 'clicked':     return sentData.filter(e => e.clicked);
-      case 'replied':     return sentData.filter(e => e.replied);
-      case 'interested':  return sentData.filter(e => (e.interest || e.interest_status) === 'interested');
-      case 'not_opened':  return sentData.filter(e => !e.opened);
-      case 'bounced':     return sentData.filter(e => e.lead_status === 'bounced');
-      case 'unsubscribed':return sentData.filter(e => e.lead_status === 'unsubscribed');
-      default:            return sentData;
-    }
-  }, [sentData, filter]);
+function SentEmailsPanel({ campaignId, filter, onFilterChange }) {
+  const SENT_PAGE_SIZE = 100;
+  const [items, setItems] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const params = new URLSearchParams({
+      page: String(page),
+      page_size: String(SENT_PAGE_SIZE),
+      filter,
+    });
+    api.get(`/campaigns/${campaignId}/sent/page?${params}`)
+      .then(res => {
+        if (cancelled) return;
+        setItems(res.items || []);
+        setTotal(res.total || 0);
+        setHasMore(!!res.has_more);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setItems([]);
+        setTotal(0);
+        setHasMore(false);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [campaignId, filter, page]);
+
+  const changeFilter = (value) => {
+    setPage(1);
+    onFilterChange(value);
+  };
 
   const fmt = (isoStr) => {
     if (!isoStr) return '';
@@ -1954,7 +2073,7 @@ function SentEmailsPanel({ sentData = [], filter, onFilterChange }) {
         {SENT_FILTER_OPTIONS.map(opt => (
           <button
             key={opt.value}
-            onClick={() => onFilterChange(opt.value)}
+            onClick={() => changeFilter(opt.value)}
             className={`px-2.5 py-1 text-xs font-medium rounded-full border transition-colors ${
               filter === opt.value
                 ? 'bg-teal-500 text-white border-teal-500'
@@ -1964,10 +2083,12 @@ function SentEmailsPanel({ sentData = [], filter, onFilterChange }) {
             {opt.label}
           </button>
         ))}
-        <span className="text-xs text-gray-400 ml-2">{filtered.length} email{filtered.length !== 1 ? 's' : ''}</span>
+        <span className="text-xs text-gray-400 ml-2">{total.toLocaleString()} email{total !== 1 ? 's' : ''}</span>
       </div>
 
-      {filtered.length === 0 ? (
+      {loading && items.length === 0 ? (
+        <div className="py-8 text-center text-gray-400 text-sm">Loading sent emails…</div>
+      ) : items.length === 0 ? (
         <div className="py-8 text-center text-gray-400 text-sm">No emails match this filter.</div>
       ) : (
         <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
@@ -1987,7 +2108,7 @@ function SentEmailsPanel({ sentData = [], filter, onFilterChange }) {
               </tr>
             </thead>
             <tbody>
-              {filtered.map(e => (
+              {items.map(e => (
                 <tr key={e.log_id} className="border-b border-gray-100 hover:bg-gray-50/60">
                   <td className="px-3 py-2 whitespace-nowrap text-gray-500 text-xs">{fmt(e.sent_at)}</td>
                   <td className="px-3 py-2 font-mono text-xs text-gray-700 max-w-[200px] truncate" title={e.inbox_email || ''}>{e.inbox_email || '—'}</td>
@@ -2028,6 +2149,16 @@ function SentEmailsPanel({ sentData = [], filter, onFilterChange }) {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {total > SENT_PAGE_SIZE && (
+        <div className="flex items-center justify-end gap-2 pt-2 text-xs text-gray-500">
+          <span>
+            {(page - 1) * SENT_PAGE_SIZE + 1}–{Math.min(page * SENT_PAGE_SIZE, total)} of {total.toLocaleString()} emails
+          </span>
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage(p => p - 1)}>Prev</Button>
+          <Button variant="outline" size="sm" disabled={!hasMore} onClick={() => setPage(p => p + 1)}>Next</Button>
         </div>
       )}
     </div>

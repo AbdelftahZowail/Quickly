@@ -2,7 +2,7 @@
 
 Covers the second pass of the SSRF hardening:
 
-* ``app.backup_pg.post_backup_webhook`` (scheduled backup delivery)
+* ``app.backup_pg.post_backup_webhook_file`` (scheduled backup delivery)
 * ``app.routers.inbox`` Beacon connect / disconnect calls
 * ``app.routers.system_health`` tracking-domain and Beacon health probes
 * ``app.email_verification.CustomHttpProvider`` (user URL template)
@@ -20,7 +20,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
-from app.backup_pg import BackupError, post_backup_webhook
+from app.backup_pg import BackupError, post_backup_webhook_file
 from app.email_verification import (
     UNKNOWN,
     VALID,
@@ -81,45 +81,51 @@ def _mock_sync_client(json_data=None, status_code=200):
 
 
 # ---------------------------------------------------------------------------
-# backup_pg.post_backup_webhook
+# backup_pg.post_backup_webhook_file
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url", PRIVATE_URLS)
-async def test_backup_webhook_rejects_private_target(url):
+async def test_backup_webhook_rejects_private_target(url, tmp_path):
+    payload = tmp_path / "backup.qbk"
+    payload.write_bytes(b"dump")
     with patch("app.backup_pg.httpx.AsyncClient") as mock_cls:
         with pytest.raises(BackupError) as exc_info:
-            await post_backup_webhook(url, b"dump", "backup.qbk")
+            await post_backup_webhook_file(url, payload, "backup.qbk")
 
     assert "rejected" in str(exc_info.value).lower()
     mock_cls.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_backup_webhook_rejects_rebound_hostname(monkeypatch):
+async def test_backup_webhook_rejects_rebound_hostname(monkeypatch, tmp_path):
     """A hostname resolving to a private IP at dispatch time is refused."""
 
     def fake_getaddrinfo(host, *args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
 
     monkeypatch.setattr("app.security.socket.getaddrinfo", fake_getaddrinfo)
+    payload = tmp_path / "backup.qbk"
+    payload.write_bytes(b"dump")
 
     with patch("app.backup_pg.httpx.AsyncClient") as mock_cls:
         with pytest.raises(BackupError):
-            await post_backup_webhook("https://rebind.example/hook", b"dump", "backup.qbk")
+            await post_backup_webhook_file("https://rebind.example/hook", payload, "backup.qbk")
 
     mock_cls.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_backup_webhook_allows_public_target_without_redirects():
+async def test_backup_webhook_allows_public_target_without_redirects(tmp_path):
     mock_client = _mock_async_client()
+    payload = tmp_path / "backup.qbk"
+    payload.write_bytes(b"dump")
 
     with patch(
         "app.backup_pg.httpx.AsyncClient", return_value=mock_client
     ) as mock_cls:
-        await post_backup_webhook(PUBLIC_URL, b"dump", "backup.qbk")
+        await post_backup_webhook_file(PUBLIC_URL, payload, "backup.qbk")
 
     mock_client.post.assert_awaited_once()
     assert mock_cls.call_args.kwargs["follow_redirects"] is False

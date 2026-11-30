@@ -1,13 +1,21 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { api, apiCache } from '../api';
+import { api } from '../api';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { useConfirm } from '../context/ConfirmContext';
 import { useNotify } from '../context/NotificationContext';
 
+const PAGE_SIZE = 50;
+
 export default function Campaigns() {
-  const [campaigns, setCampaigns] = useState(() => apiCache.get('/campaigns') || []);
+  const [items, setItems] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
+  const [sort, setSort] = useState('priority');
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
   // scheduling strategy from server ("priority" or other)
@@ -17,21 +25,49 @@ export default function Campaigns() {
   const confirm = useConfirm();
   const notify = useNotify();
 
-  const load = useCallback(async () => {
-    try {
-      const [camp, strat] = await Promise.all([
-        api.get('/campaigns'),
-        api.get('/settings/scheduling-strategy').catch(() => ({ scheduling_strategy: 'priority' })),
-      ]);
-      setCampaigns(camp);
-      setStrategy(strat.scheduling_strategy || 'priority');
-      setOrderChanged(false);
-    } catch (e) {
-      setError('Failed to load campaigns');
-    }
+  useEffect(() => {
+    const timer = setTimeout(() => { setQuery(search.trim()); setPage(1); }, 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api.get('/settings/scheduling-strategy', { signal: controller.signal })
+      .then(d => setStrategy(d.scheduling_strategy || 'priority'))
+      .catch(() => {});
+    return () => controller.abort();
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  const load = useCallback(async (signal) => {
+    if (signal?.aborted) return;
+    setLoading(true);
+    try {
+      const params = new URLSearchParams({ page: String(page), page_size: String(PAGE_SIZE), sort });
+      if (query) params.set('search', query);
+      const data = await api.get(`/campaigns?${params}`, { signal });
+      if (signal?.aborted) return;
+      setItems(data.items || []);
+      setTotal(data.total || 0);
+      setOrderChanged(false);
+      setError(null);
+    } catch (e) {
+      if (e.name === 'AbortError' || signal?.aborted) return;
+      setError('Failed to load campaigns');
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [page, query, sort]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  const isPriority = strategy === 'priority';
+  const MAX_REORDER_CAMPAIGNS = 1000;
+  const canReorder = isPriority && sort === 'priority' && !query && total <= MAX_REORDER_CAMPAIGNS;
+  const lastPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   // drag and drop helpers (only used when strategy === 'priority')
   const onDragStart = (e, idx) => {
@@ -52,10 +88,10 @@ export default function Campaigns() {
     e.currentTarget.classList.remove('drag-over');
     const src = dragSrcIdx.current;
     if (src === null || src === idx) return;
-    const newList = [...campaigns];
+    const newList = [...items];
     const [moved] = newList.splice(src, 1);
     newList.splice(idx, 0, moved);
-    setCampaigns(newList);
+    setItems(newList);
     setOrderChanged(true);
   };
   const onDragEnd = (e) => {
@@ -66,9 +102,20 @@ export default function Campaigns() {
   const saveOrder = async () => {
     if (!orderChanged) return;
     try {
-      await api.post('/campaigns/reorder', { campaign_ids: campaigns.map(c => c.id) });
+      let campaignIds = items.map(c => c.id);
+      if (total > PAGE_SIZE) {
+        // The backend renumbers every id it receives, so a single page cannot
+        // be posted alone. Splice this page's new order into the full
+        // priority-ordered id list and post that.
+        const options = await api.get(`/campaigns/options?limit=${MAX_REORDER_CAMPAIGNS}`);
+        const allIds = options.map(c => c.id);
+        allIds.splice((page - 1) * PAGE_SIZE, campaignIds.length, ...campaignIds);
+        campaignIds = allIds;
+      }
+      await api.post('/campaigns/reorder', { campaign_ids: campaignIds });
       setOrderChanged(false);
       notify({ type: 'success', message: 'Order saved' });
+      load();
     } catch (e) {
       notify({ type: 'error', message: 'Error saving order' });
     }
@@ -98,12 +145,11 @@ export default function Campaigns() {
     return <div className="p-8 text-red-600">{error}</div>;
   }
 
-  const isPriority = strategy === 'priority';
   const banner = isPriority ? (
     <div className="mb-4 flex items-center gap-2 text-xs text-gray-500">
       <span className="font-medium text-gray-700">Priority</span>
       <span>·</span>
-      <span>Drag rows to reorder</span>
+      <span>{canReorder ? 'Drag rows to reorder' : `Reorder needs priority sort, no search, and ≤${MAX_REORDER_CAMPAIGNS} campaigns`}</span>
       <span>·</span>
       <Link to="/settings#general" className="underline text-teal-500">Change strategy</Link>
     </div>
@@ -120,11 +166,36 @@ export default function Campaigns() {
 
       {banner}
 
-      {campaigns.length === 0 && (
-        <Card>No campaigns yet. <Link className="text-teal-500" to="/campaigns/add">Create campaign</Link>.</Card>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search campaigns"
+          className="border rounded px-2 py-1 text-sm w-64"
+          aria-label="Search campaigns"
+        />
+        <select
+          value={sort}
+          onChange={e => { setSort(e.target.value); setPage(1); }}
+          className="border rounded px-2 py-1 text-sm"
+          aria-label="Sort campaigns"
+        >
+          <option value="priority">Priority</option>
+          <option value="name">Name</option>
+          <option value="created">Newest</option>
+        </select>
+        <span className="text-xs text-gray-500">
+          {total === 0 ? '0 campaigns' : `${(page - 1) * PAGE_SIZE + 1}–${Math.min(page * PAGE_SIZE, total)} of ${total}`}
+        </span>
+      </div>
+
+      {!loading && items.length === 0 && (
+        <Card>
+          {query ? 'No campaigns match this search.' : <>No campaigns yet. <Link className="text-teal-500" to="/campaigns/add">Create campaign</Link>.</>}
+        </Card>
       )}
 
-      {campaigns.length > 0 && (
+      {items.length > 0 && (
         <>
           <Card className="overflow-auto">
             <table className="w-full table-auto border-collapse">
@@ -139,7 +210,7 @@ export default function Campaigns() {
               </tr>
             </thead>
             <tbody>
-              {campaigns.map((c, idx) => {
+              {items.map((c, idx) => {
                 // compute simple progress metrics using the stats object supplied by
                 // the backend.  we assume stats always exists because the schema
                 // defaults to zero-values.
@@ -203,19 +274,19 @@ export default function Campaigns() {
                 return (
                   <tr
                     key={c.id}
-                    draggable={isPriority}
-                    onDragStart={e => isPriority && onDragStart(e, idx)}
-                    onDragOver={e => isPriority && onDragOver(e)}
-                    onDragLeave={e => isPriority && onDragLeave(e)}
-                    onDrop={e => isPriority && onDrop(e, idx)}
-                    onDragEnd={e => isPriority && onDragEnd(e)}
+                    draggable={canReorder}
+                    onDragStart={e => canReorder && onDragStart(e, idx)}
+                    onDragOver={e => canReorder && onDragOver(e)}
+                    onDragLeave={e => canReorder && onDragLeave(e)}
+                    onDrop={e => canReorder && onDrop(e, idx)}
+                    onDragEnd={e => canReorder && onDragEnd(e)}
                   >
                     {isPriority && (
                       <>
                         <td className="py-2">
-                          <span className="cursor-grab text-gray-400">&#8942;&#8942;</span>
+                          <span className={`text-gray-400 ${canReorder ? 'cursor-grab' : 'opacity-30'}`}>&#8942;&#8942;</span>
                         </td>
-                        <td className="py-2 text-gray-500 text-xs">{idx + 1}</td>
+                        <td className="py-2 text-gray-500 text-xs">{c.priority}</td>
                       </>
                     )}
                     <td className="py-2">
@@ -291,6 +362,18 @@ export default function Campaigns() {
             </div>
           )}
         </>
+      )}
+
+      {lastPage > 1 && (
+        <div className="flex items-center gap-3">
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>
+            Previous
+          </Button>
+          <span className="text-sm text-gray-600">Page {page} of {lastPage}</span>
+          <Button variant="outline" size="sm" disabled={page >= lastPage} onClick={() => setPage(p => p + 1)}>
+            Next
+          </Button>
+        </div>
       )}
 
       <div className="mt-4">

@@ -5,11 +5,14 @@ import json
 import os
 import struct
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+CHUNK = 1024 * 1024
 
 MAGIC = b"QUICKLYBK\x02"
 LEGACY_MAGIC = b"QUICKLYBK\x01"
@@ -92,197 +95,287 @@ def build_manifest_dict(
     }
 
 
-def _inner_blob(manifest: dict[str, Any], dump: bytes) -> bytes:
-    mj = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    if len(mj) > MAX_MANIFEST_JSON:
-        raise BackupPackageError("Manifest too large")
-    return struct.pack(">I", len(mj)) + mj + dump
+# ---------------------------------------------------------------------------
+# File codec: stream a dump/package of any size without holding it in memory.
+# This is the only pack/unpack implementation; .qbk bytes are format-stable.
+# ---------------------------------------------------------------------------
+
+def _derive_key(password: str, salt: bytes) -> bytes:
+    return PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=_PBKDF2_ITERATIONS,
+    ).derive(password.encode("utf-8"))
 
 
-def _parse_inner(inner: bytes) -> tuple[dict[str, Any], bytes]:
-    if len(inner) < 4:
-        raise BackupPackageError("Backup payload too small")
-    (mlen,) = struct.unpack(">I", inner[:4])
-    if mlen > MAX_MANIFEST_JSON or 4 + mlen > len(inner):
-        raise BackupPackageError("Invalid manifest length")
-    raw_m = inner[4 : 4 + mlen]
-    dump = inner[4 + mlen :]
-    if not dump.startswith(b"PGDMP"):
-        raise BackupPackageError("Backup does not contain a valid PostgreSQL custom-format dump")
-    try:
-        manifest = json.loads(raw_m.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
-        raise BackupPackageError("Invalid manifest JSON") from e
-    if not isinstance(manifest, dict):
-        raise BackupPackageError("Invalid manifest")
-    return manifest, dump
-
-
-def _reject_legacy_magic(raw: bytes) -> None:
-    if len(raw) >= len(LEGACY_MAGIC) and raw[: len(LEGACY_MAGIC)] == LEGACY_MAGIC:
+def _read_file_header(f):
+    """Return (flag, hint, preview, header_bytes) from an open backup file."""
+    magic = f.read(len(MAGIC))
+    if magic[: len(LEGACY_MAGIC)] == LEGACY_MAGIC:
         raise BackupPackageError(
             "This backup uses an older file format. Export a new .qbk from Settings → Backup "
             "on a current Quickly instance."
         )
-
-
-def pack_backup(
-    manifest: dict[str, Any],
-    dump: bytes,
-    *,
-    encrypt: bool,
-    password: str | None = None,
-    password_hint: str = "",
-) -> bytes:
-    manifest = dict(manifest)
-    manifest["format_version"] = VERSION
-    manifest["encrypted"] = encrypt
-    if not dump.startswith(b"PGDMP"):
-        raise BackupPackageError("Internal error: expected pg_dump custom-format data")
-    hint = (password_hint or "").strip().encode("utf-8")
-    if len(hint) > MAX_HINT_LEN:
-        raise BackupPackageError(f"Password hint must be at most {MAX_HINT_LEN} characters")
-
-    inner = _inner_blob(manifest, dump)
-    out = bytearray(MAGIC)
-    if encrypt:
-        if not password or len(password) < MIN_PASSWORD_LEN:
-            raise BackupPackageError(f"Password must be at least {MIN_PASSWORD_LEN} characters")
-        out.append(FLAG_ENCRYPTED)
-        out.extend(struct.pack(">I", len(hint)))
-        out.extend(hint)
-        preview = build_preview_manifest(manifest)
-        prev_bytes = json.dumps(preview, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        if len(prev_bytes) > MAX_MANIFEST_JSON:
-            raise BackupPackageError("Preview manifest too large")
-        out.extend(struct.pack(">I", len(prev_bytes)))
-        out.extend(prev_bytes)
-        salt = os.urandom(_SALT_LEN)
-        nonce = os.urandom(_NONCE_LEN)
-        key = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=_PBKDF2_ITERATIONS,
-        ).derive(password.encode("utf-8"))
-        aes = AESGCM(key)
-        aad = bytes(out)
-        ct = aes.encrypt(nonce, inner, aad)
-        out.extend(salt)
-        out.extend(nonce)
-        out.extend(ct)
-    else:
-        out.append(FLAG_PLAIN)
-        out.extend(struct.pack(">I", len(hint)))
-        out.extend(hint)
-        out.extend(inner)
-    return bytes(out)
-
-
-def _header_after_hint(raw: bytes) -> tuple[int, int, str]:
-    """Return (flag, position after hint bytes, hint str)."""
-    if len(raw) < len(MAGIC) + 1 + 4:
-        raise BackupPackageError("File too small to be a Quickly backup")
-    _reject_legacy_magic(raw)
-    if raw[: len(MAGIC)] != MAGIC:
+    if magic != MAGIC:
         raise BackupPackageError(
             "Not a Quickly backup file (.qbk). Download a new backup from Settings → Backup."
         )
-    pos = len(MAGIC)
-    flag = raw[pos]
-    pos += 1
-    if pos + 4 > len(raw):
+    header = bytearray(magic)
+    flag_b = f.read(1)
+    if not flag_b:
         raise BackupPackageError("Truncated backup header")
-    (hint_len,) = struct.unpack(">I", raw[pos : pos + 4])
-    pos += 4
-    if hint_len > MAX_HINT_LEN or pos + hint_len > len(raw):
+    flag = flag_b[0]
+    header += flag_b
+    hint_len_b = f.read(4)
+    if len(hint_len_b) != 4:
+        raise BackupPackageError("Truncated backup header")
+    (hint_len,) = struct.unpack(">I", hint_len_b)
+    if hint_len > MAX_HINT_LEN:
         raise BackupPackageError("Invalid backup header")
-    hint_b = raw[pos : pos + hint_len]
-    pos += hint_len
+    hint_b = f.read(hint_len)
+    if len(hint_b) != hint_len:
+        raise BackupPackageError("Truncated backup header")
+    header += hint_len_b + hint_b
     try:
-        hint_s = hint_b.decode("utf-8")
+        hint = hint_b.decode("utf-8")
     except UnicodeDecodeError as e:
         raise BackupPackageError("Invalid password hint encoding") from e
-    return flag, pos, hint_s
 
-
-def read_backup_metadata(raw: bytes) -> tuple[dict[str, Any], bool, str]:
-    """
-    Read backup summary without decrypting.
-    For encrypted files, returns the plaintext preview manifest (masked admin emails).
-    """
-    flag, pos, hint_s = _header_after_hint(raw)
-    if flag == FLAG_PLAIN:
-        inner = raw[pos:]
-        manifest, _dump = _parse_inner(inner)
-        return manifest, False, hint_s
+    preview = None
     if flag == FLAG_ENCRYPTED:
-        if pos + 4 > len(raw):
+        prev_len_b = f.read(4)
+        if len(prev_len_b) != 4:
             raise BackupPackageError("Truncated encrypted backup")
-        (preview_len,) = struct.unpack(">I", raw[pos : pos + 4])
-        pos += 4
-        if preview_len > MAX_MANIFEST_JSON or pos + preview_len > len(raw):
+        (prev_len,) = struct.unpack(">I", prev_len_b)
+        if prev_len > MAX_MANIFEST_JSON:
             raise BackupPackageError("Invalid preview length")
-        preview_b = raw[pos : pos + preview_len]
+        preview_b = f.read(prev_len)
+        if len(preview_b) != prev_len:
+            raise BackupPackageError("Truncated encrypted backup")
+        header += prev_len_b + preview_b
         try:
             preview = json.loads(preview_b.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise BackupPackageError("Invalid preview manifest") from e
         if not isinstance(preview, dict):
             raise BackupPackageError("Invalid preview manifest")
-        return preview, True, hint_s
-    raise BackupPackageError("Unknown backup format")
+    return flag, hint, preview, bytes(header)
 
 
-def unpack_backup(raw: bytes, password: str | None = None) -> tuple[dict[str, Any], bytes]:
-    flag, pos, _hint_s = _header_after_hint(raw)
+def _copy_chunks(src, dst) -> None:
+    while True:
+        chunk = src.read(CHUNK)
+        if not chunk:
+            return
+        dst.write(chunk)
 
-    if flag == FLAG_PLAIN:
-        inner = raw[pos:]
-        return _parse_inner(inner)
 
-    if flag == FLAG_ENCRYPTED:
-        if pos + 4 > len(raw):
-            raise BackupPackageError("Truncated encrypted backup")
-        (preview_len,) = struct.unpack(">I", raw[pos : pos + 4])
-        pos += 4
-        if preview_len > MAX_MANIFEST_JSON or pos + preview_len > len(raw):
-            raise BackupPackageError("Invalid preview length")
-        pos += preview_len
+def _parse_manifest_json(raw_m: bytes) -> dict[str, Any]:
+    try:
+        manifest = json.loads(raw_m.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise BackupPackageError("Invalid manifest JSON") from e
+    if not isinstance(manifest, dict):
+        raise BackupPackageError("Invalid manifest")
+    return manifest
+
+
+def _split_inner_file(inner_path: Path, dump_path: Path) -> dict[str, Any]:
+    """Validate the inner manifest/dump header, then stream the dump out."""
+    with open(inner_path, "rb") as src:
+        len_b = src.read(4)
+        if len(len_b) != 4:
+            raise BackupPackageError("Backup payload too small")
+        (mlen,) = struct.unpack(">I", len_b)
+        if mlen > MAX_MANIFEST_JSON:
+            raise BackupPackageError("Invalid manifest length")
+        raw_m = src.read(mlen)
+        if len(raw_m) != mlen:
+            raise BackupPackageError("Truncated manifest")
+        # Validate everything before creating the output so a corrupt package
+        # never leaves a half-written dump behind.
+        if src.read(5) != b"PGDMP":
+            raise BackupPackageError(
+                "Backup does not contain a valid PostgreSQL custom-format dump"
+            )
+        manifest = _parse_manifest_json(raw_m)
+        with open(dump_path, "wb") as out:
+            out.write(b"PGDMP")
+            _copy_chunks(src, out)
+    return manifest
+
+
+def pack_backup_to_file(
+    manifest: dict[str, Any],
+    dump_path: str | Path,
+    out_path: str | Path,
+    *,
+    encrypt: bool,
+    password: str | None = None,
+    password_hint: str = "",
+) -> None:
+    """Stream a pg_dump file into a .qbk file."""
+    manifest = dict(manifest)
+    manifest["format_version"] = VERSION
+    manifest["encrypted"] = encrypt
+    dump_path = Path(dump_path)
+    out_path = Path(out_path)
+    with open(dump_path, "rb") as d:
+        if d.read(5) != b"PGDMP":
+            raise BackupPackageError("Internal error: expected pg_dump custom-format data")
+    mj = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(mj) > MAX_MANIFEST_JSON:
+        raise BackupPackageError("Manifest too large")
+    inner_prefix = struct.pack(">I", len(mj)) + mj
+
+    hint = (password_hint or "").strip().encode("utf-8")
+    if len(hint) > MAX_HINT_LEN:
+        raise BackupPackageError(f"Password hint must be at most {MAX_HINT_LEN} characters")
+
+    header = bytearray(MAGIC)
+    if encrypt:
+        if not password or len(password) < MIN_PASSWORD_LEN:
+            raise BackupPackageError(f"Password must be at least {MIN_PASSWORD_LEN} characters")
+        header.append(FLAG_ENCRYPTED)
+        header.extend(struct.pack(">I", len(hint)))
+        header.extend(hint)
+        preview = build_preview_manifest(manifest)
+        prev_bytes = json.dumps(preview, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if len(prev_bytes) > MAX_MANIFEST_JSON:
+            raise BackupPackageError("Preview manifest too large")
+        header.extend(struct.pack(">I", len(prev_bytes)))
+        header.extend(prev_bytes)
+        salt = os.urandom(_SALT_LEN)
+        nonce = os.urandom(_NONCE_LEN)
+        encryptor = Cipher(algorithms.AES(_derive_key(password, salt)), modes.GCM(nonce)).encryptor()
+        encryptor.authenticate_additional_data(bytes(header))
+        with open(out_path, "wb") as out:
+            out.write(header)
+            out.write(salt)
+            out.write(nonce)
+            out.write(encryptor.update(inner_prefix))
+            with open(dump_path, "rb") as d:
+                while True:
+                    chunk = d.read(CHUNK)
+                    if not chunk:
+                        break
+                    out.write(encryptor.update(chunk))
+            # GCM returns the authentication tag via .tag, not finalize().
+            out.write(encryptor.finalize())
+            out.write(encryptor.tag)
+    else:
+        header.append(FLAG_PLAIN)
+        header.extend(struct.pack(">I", len(hint)))
+        header.extend(hint)
+        with open(out_path, "wb") as out:
+            out.write(header)
+            out.write(inner_prefix)
+            with open(dump_path, "rb") as d:
+                _copy_chunks(d, out)
+
+
+def unpack_backup_file(
+    qbk_path: str | Path, dump_path: str | Path, password: str | None = None
+) -> dict[str, Any]:
+    """Stream a .qbk file into its pg_dump payload; return the manifest."""
+    qbk_path = Path(qbk_path)
+    dump_path = Path(dump_path)
+    with open(qbk_path, "rb") as f:
+        flag, _hint, _preview, header = _read_file_header(f)
+        if flag == FLAG_PLAIN:
+            len_b = f.read(4)
+            if len(len_b) != 4:
+                raise BackupPackageError("Backup payload too small")
+            (mlen,) = struct.unpack(">I", len_b)
+            if mlen > MAX_MANIFEST_JSON:
+                raise BackupPackageError("Invalid manifest length")
+            raw_m = f.read(mlen)
+            if len(raw_m) != mlen:
+                raise BackupPackageError("Truncated manifest")
+            # Validate everything before creating the output so corrupt input
+            # never leaves a half-written dump behind.
+            magic = f.read(5)
+            if magic != b"PGDMP":
+                raise BackupPackageError(
+                    "Backup does not contain a valid PostgreSQL custom-format dump"
+                )
+            manifest = _parse_manifest_json(raw_m)
+            with open(dump_path, "wb") as out:
+                out.write(magic)
+                _copy_chunks(f, out)
+            return manifest
+
+        if flag != FLAG_ENCRYPTED:
+            raise BackupPackageError("Unknown backup format version")
         if not password:
             raise BackupPackageError("This backup is password-protected")
-        need = _SALT_LEN + _NONCE_LEN
-        if pos + need > len(raw):
+        salt = f.read(_SALT_LEN)
+        nonce = f.read(_NONCE_LEN)
+        if len(salt) != _SALT_LEN or len(nonce) != _NONCE_LEN:
             raise BackupPackageError("Truncated encrypted backup")
-        aad_end = pos
-        salt = raw[pos : pos + _SALT_LEN]
-        pos += _SALT_LEN
-        nonce = raw[pos : pos + _NONCE_LEN]
-        pos += _NONCE_LEN
-        ct = raw[pos:]
-        if len(ct) < 16:
-            raise BackupPackageError("Truncated ciphertext")
-        key = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=_PBKDF2_ITERATIONS,
-        ).derive(password.encode("utf-8"))
-        aes = AESGCM(key)
-        aad = raw[:aad_end]
+        decryptor = Cipher(algorithms.AES(_derive_key(password, salt)), modes.GCM(nonce)).decryptor()
+        decryptor.authenticate_additional_data(header)
+        inner_path = dump_path.with_suffix(dump_path.suffix + ".inner")
+        tail = b""
         try:
-            inner = aes.decrypt(nonce, ct, aad)
-        except Exception as e:
-            raise BackupPackageError("Wrong password or corrupted backup") from e
-        return _parse_inner(inner)
+            with open(inner_path, "wb") as inner:
+                while True:
+                    chunk = f.read(CHUNK)
+                    if not chunk:
+                        break
+                    tail += chunk
+                    if len(tail) > 16:
+                        body, tail = tail[:-16], tail[-16:]
+                        inner.write(decryptor.update(body))
+                if len(tail) != 16:
+                    raise BackupPackageError("Truncated ciphertext")
+                try:
+                    inner.write(decryptor.finalize_with_tag(tail))
+                except Exception as e:
+                    raise BackupPackageError("Wrong password or corrupted backup") from e
+            return _split_inner_file(inner_path, dump_path)
+        finally:
+            try:
+                inner_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    raise BackupPackageError("Unknown backup format version")
+
+def read_backup_metadata_file(
+    path: str | Path,
+) -> tuple[dict[str, Any], bool, str]:
+    """Header-only metadata read; never loads the dump."""
+    with open(path, "rb") as f:
+        flag, hint, preview, _header = _read_file_header(f)
+        if flag == FLAG_ENCRYPTED:
+            if preview is None:
+                raise BackupPackageError("Invalid preview manifest")
+            return preview, True, hint
+        if flag != FLAG_PLAIN:
+            raise BackupPackageError("Unknown backup format")
+        len_b = f.read(4)
+        if len(len_b) != 4:
+            raise BackupPackageError("Truncated backup")
+        (mlen,) = struct.unpack(">I", len_b)
+        if mlen > MAX_MANIFEST_JSON:
+            raise BackupPackageError("Invalid manifest length")
+        raw_m = f.read(mlen)
+        if len(raw_m) != mlen:
+            raise BackupPackageError("Truncated manifest")
+        # Preserve the old metadata contract: a plain .qbk is only valid when it
+        # carries a PostgreSQL custom-format payload (still a header-only read).
+        if f.read(5) != b"PGDMP":
+            raise BackupPackageError(
+                "Backup does not contain a valid PostgreSQL custom-format dump"
+            )
+        return _parse_manifest_json(raw_m), False, hint
 
 
-def read_password_hint(raw: bytes) -> str | None:
-    """Return hint from file header without decrypting; None if not a current Quickly backup."""
+def read_password_hint_file(path: str | Path) -> str | None:
     try:
-        _flag, _pos, hint_s = _header_after_hint(raw)
-        return hint_s or None
-    except BackupPackageError:
+        with open(path, "rb") as f:
+            _flag, hint, _preview, _header = _read_file_header(f)
+        return hint or None
+    except (OSError, BackupPackageError):
         return None

@@ -24,7 +24,7 @@ export async function getCampaigns(
   try {
     const rows = (await quicklyRequest.call(this, credentials as IDataObject, {
       method: 'GET',
-      path: '/api/campaigns',
+      path: '/api/campaigns/options?limit=1000',
     })) as IDataObject[];
     if (!Array.isArray(rows)) {
       return [{ name: '— Invalid response —', value: '' }];

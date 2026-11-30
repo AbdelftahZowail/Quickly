@@ -71,14 +71,39 @@ def _sync_detect_provider(email: str) -> Optional[str]:
         return None
 
 
+# Domain lookups are stable for a session; caching them keeps CSV imports and
+# bulk detection from repeating DNS for every lead at the same provider.
+_MAX_DOMAIN_CACHE = 4096
+_domain_cache: dict[str, str] = {}
+
+
+def clear_domain_cache() -> None:
+    _domain_cache.clear()
+
+
 async def detect_provider_for_email(email: str) -> Optional[str]:
     """Async wrapper – runs the blocking DNS lookup in a thread pool.
 
     Returns the provider name (e.g. ``"Google Workspace"``, ``"Office 365"``)
     or ``None`` if the lookup fails or the domain has no recognisable MX.
+    Results are cached per domain.
     """
+    domain = (email or "").rsplit("@", 1)[-1].strip().lower()
+    if not domain:
+        return None
+    if domain in _domain_cache:
+        return _domain_cache[domain]
+
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, _sync_detect_provider, email)
+    provider = await loop.run_in_executor(None, _sync_detect_provider, email)
+    # Only cache real answers. ``None`` means the DNS lookup failed (timeout,
+    # resolver hiccup); caching it would pin the domain to "unknown" for the
+    # rest of the process.
+    if provider is not None:
+        if len(_domain_cache) >= _MAX_DOMAIN_CACHE:
+            _domain_cache.clear()
+        _domain_cache[domain] = provider
+    return provider
 
 
 def get_inbox_provider_for_lead(lead_provider: Optional[str]) -> Optional[str]:

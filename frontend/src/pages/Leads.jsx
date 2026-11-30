@@ -118,13 +118,15 @@ export default function Leads() {
 
   const LEADS_PAGE_SIZE = 100;
 
-  const loadLeads = useCallback(async (page = 1, resetSelection = false) => {
+  const loadLeads = useCallback(async (page = 1, resetSelection = false, signal) => {
+    if (signal?.aborted) return;
     loading.start();
     try {
       const params = buildLeadsQueryParams({ tab, debouncedSearch, statusFilter, interestFilter });
       params.set('page', String(page)); params.set('page_size', String(LEADS_PAGE_SIZE));
       const qs = params.toString();
-      const data = await api.get('/leads/page' + (qs ? `?${qs}` : ''));
+      const data = await api.get('/leads/page' + (qs ? `?${qs}` : ''), { signal });
+      if (signal?.aborted) return;
       const rows = Array.isArray(data?.items) ? data.items : [];
       setLeadsTotal(data?.total || 0);
       setLeadsHasMore(!!data?.has_more);
@@ -139,6 +141,7 @@ export default function Leads() {
         return next;
       });
     } catch (e) {
+      if (e.name === 'AbortError' || signal?.aborted) return;
       notify({ type: 'error', message: e.message || 'Failed to load leads' });
     } finally {
       loading.stop();
@@ -146,7 +149,9 @@ export default function Leads() {
   }, [debouncedSearch, statusFilter, interestFilter, tab, loading, notify]);
 
   useEffect(() => {
-    loadLeads(1, true);
+    const controller = new AbortController();
+    loadLeads(1, true, controller.signal);
+    return () => controller.abort();
   }, [loadLeads]);
 
   const visibleIds = useMemo(() => leads.map((l) => l.id), [leads]);

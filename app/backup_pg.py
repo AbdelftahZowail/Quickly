@@ -7,8 +7,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import subprocess
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +37,14 @@ class BackupToolError(BackupError):
     """Raised when pg_dump or pg_restore exits with an error."""
 
 
+def _remove_partial(path: str | Path) -> None:
+    """Best-effort removal of a dump file left behind by a failed pg_dump."""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def is_postgresql_url(database_url: str) -> bool:
     u = database_url.strip().lower()
     if u.startswith("sqlite"):
@@ -56,21 +64,31 @@ def sync_connection_uri(database_url: str) -> str:
     return u
 
 
-def pg_dump_custom(database_url: str) -> bytes:
-    """Run pg_dump -Fc --no-owner; return custom-format bytes."""
+def pg_dump_custom_to_path(database_url: str, path: str | Path) -> None:
+    """Stream pg_dump custom format straight to *path* (no in-memory dump)."""
     if not is_postgresql_url(database_url):
         raise BackupUnsupportedError("Backups require a PostgreSQL DATABASE_URL")
     uri = sync_connection_uri(database_url)
-    proc = subprocess.run(
-        ["pg_dump", "-Fc", "--no-owner", "-d", uri],
-        capture_output=True,
-        timeout=3600,
-    )
+    opened = False
+    try:
+        with open(path, "wb") as out:
+            opened = True
+            proc = subprocess.run(
+                ["pg_dump", "-Fc", "--no-owner", "-d", uri],
+                stdout=out,
+                stderr=subprocess.PIPE,
+                timeout=3600,
+            )
+    except (OSError, subprocess.SubprocessError) as e:
+        if opened:
+            _remove_partial(path)
+        log.error("pg_dump could not run: %s", e)
+        raise BackupToolError(f"pg_dump could not run: {e}") from e
     if proc.returncode != 0:
         err = (proc.stderr or b"").decode(errors="replace").strip() or "pg_dump failed"
         log.error("pg_dump failed (rc=%s): %s", proc.returncode, err)
+        _remove_partial(path)
         raise BackupToolError(err)
-    return proc.stdout
 
 
 def pg_restore_replace(database_url: str, dump_path: str | Path) -> None:
@@ -79,19 +97,23 @@ def pg_restore_replace(database_url: str, dump_path: str | Path) -> None:
         raise BackupUnsupportedError("Restore requires a PostgreSQL DATABASE_URL")
     uri = sync_connection_uri(database_url)
     path = str(dump_path)
-    proc = subprocess.run(
-        [
-            "pg_restore",
-            "--clean",
-            "--if-exists",
-            "--no-owner",
-            "-d",
-            uri,
-            path,
-        ],
-        capture_output=True,
-        timeout=7200,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                "pg_restore",
+                "--clean",
+                "--if-exists",
+                "--no-owner",
+                "-d",
+                uri,
+                path,
+            ],
+            capture_output=True,
+            timeout=7200,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        log.error("pg_restore could not run: %s", e)
+        raise BackupToolError(f"pg_restore could not run: {e}") from e
     stderr = (proc.stderr or b"").decode(errors="replace").strip()
     if proc.returncode > 1:
         log.error("pg_restore failed (rc=%s): %s", proc.returncode, stderr)
@@ -144,34 +166,30 @@ def prune_local_backups(directory: str | Path, *, keep: int = DEFAULT_LOCAL_RETE
             log.warning("Could not remove old backup %s: %s", stale, e)
 
 
-def write_local_backup(data: bytes, *, user_relative_path: str | None) -> Path | None:
-    """Write dump under the configured folder (under cwd) and prune to *keep* files."""
+def write_local_backup_file(
+    source: str | Path, *, user_relative_path: str | None
+) -> Path | None:
+    """Copy a packaged .qbk file into the configured folder and prune old ones."""
     if not local_disk_backups_enabled():
         return None
     root = resolve_backup_directory(user_relative_path)
     root.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = root / f"{BACKUP_FILENAME_PREFIX}{ts}{BACKUP_FILENAME_SUFFIX}"
-    path.write_bytes(data)
+    shutil.copyfile(source, path)
     prune_local_backups(root)
     return path
 
 
-async def post_backup_webhook(
+async def post_backup_webhook_file(
     url: str,
-    data: bytes,
+    path: str | Path,
     filename: str,
     *,
     authorization: str | None = None,
     timeout: float = 120.0,
 ) -> None:
-    """POST multipart file to webhook URL.
-
-    *url* is user-controlled: it is re-validated (with a fresh DNS resolution)
-    immediately before the request so a hostname that now points at a
-    private/reserved address is refused.  Raises :class:`BackupError` when the
-    target is not allowed.
-    """
+    """Stream a packaged backup file to a webhook (no full read into memory)."""
     blocked = validate_webhook_url(url, strict_dns=True)
     if blocked:
         log.error("Backup webhook URL rejected by SSRF guard: %r (%s)", url, blocked)
@@ -180,13 +198,14 @@ async def post_backup_webhook(
     headers = {}
     if authorization:
         headers["Authorization"] = authorization
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        resp = await client.post(
-            url,
-            headers=headers,
-            files={"file": (filename, data, "application/octet-stream")},
-        )
-        resp.raise_for_status()
+    with open(path, "rb") as fh:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            resp = await client.post(
+                url,
+                headers=headers,
+                files={"file": (filename, fh, "application/octet-stream")},
+            )
+            resp.raise_for_status()
 
 
 def validate_cron_expression(expr: str) -> bool:
@@ -195,8 +214,8 @@ def validate_cron_expression(expr: str) -> bool:
     return len(parts) == 5 and all(p.strip() for p in parts)
 
 
-async def dump_to_thread(database_url: str) -> bytes:
-    return await asyncio.to_thread(pg_dump_custom, database_url)
+async def dump_to_path_to_thread(database_url: str, path: str | Path) -> None:
+    await asyncio.to_thread(pg_dump_custom_to_path, database_url, path)
 
 
 async def restore_from_path_to_thread(database_url: str, path: str | Path) -> None:
@@ -206,48 +225,14 @@ async def restore_from_path_to_thread(database_url: str, path: str | Path) -> No
 def validate_custom_format_dump_file(path: str | Path) -> None:
     """Ensure *path* is readable by pg_restore (custom format)."""
     path = str(path)
-    proc = subprocess.run(
-        ["pg_restore", "-l", path],
-        capture_output=True,
-        timeout=300,
-    )
+    try:
+        proc = subprocess.run(
+            ["pg_restore", "-l", path],
+            capture_output=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise BackupToolError(f"pg_restore could not run: {e}") from e
     if proc.returncode != 0:
         err = (proc.stderr or b"").decode(errors="replace").strip() or "Invalid PostgreSQL dump"
         raise BackupToolError(err)
-
-
-async def validate_dump_bytes_async(dump: bytes) -> None:
-    """Run :func:`validate_custom_format_dump_file` on *dump* via a temp file."""
-
-    def _run() -> None:
-        import os
-        import tempfile
-
-        fd, path = tempfile.mkstemp(suffix=".dump")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(dump)
-            validate_custom_format_dump_file(path)
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-
-    await asyncio.to_thread(_run)
-
-
-async def restore_from_upload_to_thread(database_url: str, raw: bytes) -> None:
-    def _run() -> None:
-        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
-            tmp.write(raw)
-            tmp_path = tmp.name
-        try:
-            pg_restore_replace(database_url, tmp_path)
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
-    await asyncio.to_thread(_run)

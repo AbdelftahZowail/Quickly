@@ -1,6 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { api } from '../api';
 import { useAuth } from './AuthContext';
+import { useVisibleInterval } from '../utils/useVisibleInterval';
 
 const NotificationsContext = createContext({ count: 0, refresh: () => {} });
 
@@ -15,7 +16,6 @@ const NotificationsContext = createContext({ count: 0, refresh: () => {} });
  */
 export function NotificationsProvider({ children }) {
   const [count, setCount] = useState(0);
-  const timerRef = useRef(null);
   // This provider is mounted above AppRoutes (even on /login), so it must
   // not hit the authenticated endpoint while logged out – that 401 would
   // trigger a refresh attempt + redirect on every mount/poll.
@@ -31,20 +31,13 @@ export function NotificationsProvider({ children }) {
     }
   }, [user]);
 
-  // Polling fallback every 30 s (only while logged in).
   useEffect(() => {
-    if (!user) {
-      setCount(0);
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-      return;
-    }
-    refresh();
-    timerRef.current = setInterval(refresh, 30_000);
-    return () => clearInterval(timerRef.current);
+    if (!user) setCount(0);
+    else refresh();
   }, [refresh, user]);
+
+  // Polling fallback every 30 s, paused while the tab is hidden.
+  useVisibleInterval(refresh, 30_000, Boolean(user));
 
   // Refresh when the window regains focus (e.g. user switches back from Notifications page).
   useEffect(() => {
