@@ -281,12 +281,12 @@ def next_business_date(from_date: date, sending_days: List[int], delta_days: int
 
 
 async def count_slots_on_date(
-    session: AsyncSession, 
-    inbox_id: int, 
+    session: AsyncSession,
+    inbox_id: int,
     day: date,
     cache: Optional[dict] = None,
 ) -> int:
-    """Count queue slots for this inbox on the given date. 
+    """Count queue slots for this inbox on the given date.
     Uses cache if provided to avoid redundant queries.
     """
     if cache is not None:
@@ -296,7 +296,7 @@ async def count_slots_on_date(
         # If cache is pre-seeded, any missing key means 0 slots on this date
         if ("_preseeded",) in cache:
             return 0
-    
+
     day_start = datetime.combine(day, datetime.min.time())
     day_end = datetime.combine(day + timedelta(days=1), datetime.min.time())
     q = (
@@ -309,10 +309,10 @@ async def count_slots_on_date(
     )
     result = await session.execute(q)
     count = result.scalar() or 0
-    
+
     if cache is not None:
         cache[key] = count
-    
+
     return count
 
 
@@ -347,7 +347,7 @@ async def _get_preferred_inbox_for_lead(
     if inbox_id and inbox_id in available_inbox_ids:
         log.info("Inbox persistence (from EmailLog): lead %s -> inbox %s", lead_id, inbox_id)
         return inbox_id
-    
+
     # If no sent emails, check existing QueueSlot records
     # Get campaign_lead_id if not provided
     if campaign_lead_id is None:
@@ -359,7 +359,7 @@ async def _get_preferred_inbox_for_lead(
             )
         )
         campaign_lead_id = cl_result.scalar_one_or_none()
-    
+
     if campaign_lead_id:
         slot_result = await session.execute(
             select(QueueSlot.inbox_id)
@@ -371,7 +371,7 @@ async def _get_preferred_inbox_for_lead(
         if inbox_id and inbox_id in available_inbox_ids:
             log.info("Inbox persistence (from QueueSlot): lead %s -> inbox %s", lead_id, inbox_id)
             return inbox_id
-    
+
     return None
 
 
@@ -463,13 +463,13 @@ async def reserve_slots_for_lead(
     # Check for inbox persistence
     available_inbox_ids = [inbox[0] for inbox in inboxes]
     preferred_inbox_id = forced_inbox_id  # Use forced inbox if provided
-    
+
     if preferred_inbox_id is None:
         # Check if this lead was already contacted
         preferred_inbox_id = await _get_preferred_inbox_for_lead(
             session, lead_id, campaign.id, available_inbox_ids, campaign_lead_id
         )
-    
+
     # Lock the lead to a single inbox for all scheduled sequence slots.
     # If we already have a persisted/forced inbox, enforce it immediately.
     locked_inbox_id = preferred_inbox_id
@@ -507,7 +507,7 @@ async def reserve_slots_for_lead(
         lookahead_attempts = 0
         max_lookahead_attempts = 30  # Try up to 30 days ahead
         original_start = current_date
-        
+
         while lookahead_attempts < max_lookahead_attempts:
             fit_found = False
             if locked_inbox_id is not None:
@@ -541,11 +541,11 @@ async def reserve_slots_for_lead(
                 #         original_start, current_date
                 #     )
                 break
-            
+
             # Try next business day
             current_date = next_business_date(current_date, sending_days, 1)
             lookahead_attempts += 1
-        
+
         if lookahead_attempts >= max_lookahead_attempts:
             # log.warning(
             #     "  -> Lookahead optimization: could not find ideal start date after %d attempts; proceeding anyway",
@@ -555,7 +555,7 @@ async def reserve_slots_for_lead(
 
     for idx, seq in to_schedule:
         is_follow_up = (idx > 0)
-        
+
         if is_follow_up:
             if scheduled_dates:
                 prev_send_date = scheduled_dates[-1]
@@ -565,7 +565,7 @@ async def reserve_slots_for_lead(
             else:
                 prev_send_date = current_date
             wait_days = seq.wait_days_after_previous
-            
+
             # Follow-ups MUST be scheduled exactly wait_days after the previous email
             # Do NOT use load balancing for follow-ups
             current_date = next_business_date(prev_send_date, sending_days, wait_days)
@@ -592,7 +592,7 @@ async def reserve_slots_for_lead(
                 round_robin,
                 cache
             )
-            
+
             # Follow-ups must not exceed inbox daily capacity.
             # If target date is full, leave this and remaining follow-ups unscheduled.
             if picked is None and is_follow_up:
@@ -606,7 +606,7 @@ async def reserve_slots_for_lead(
                 while current_date.weekday() not in sending_days:
                     current_date += timedelta(days=1)
                 continue
-            
+
             if picked is not None:
                 inbox_id, max_per_day = picked
                 if locked_inbox_id is None:
@@ -765,7 +765,7 @@ async def reserve_slots_for_lead(
                 inbox_tuple = next(i for i in inboxes if i[0] == inbox_id)
                 round_robin = (inboxes.index(inbox_tuple) + 1) % len(inboxes)
                 break
-            
+
             # Advance to next business day (for both first emails and follow-ups)
             current_date += timedelta(days=1)
             while current_date.weekday() not in sending_days:

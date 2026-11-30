@@ -45,10 +45,9 @@ SEEDS = range(12)
 # day, including campaigns that schedule in another timezone.
 FROZEN_UTC = datetime(2026, 3, 2, 0, 0)
 
-# Seeds where the engine's new-enrollment lookahead moves a lead's whole chain
-# to a later day even though the first step's ideal day still had room.
-# QUEUE_RULES rule 6 says not to; the oracle places the first step and pushes
-# only the step that hits the limit.  Reported, not papered over in the oracle.
+# The oracle models rule 6 literally: only the next unsent step decides the
+# start day.  Parity here is what caught the whole-chain lookahead that used to
+# move a lead past a day with free capacity.
 @pytest.fixture(autouse=True)
 def _frozen_clock(monkeypatch):
     import app.time as app_time

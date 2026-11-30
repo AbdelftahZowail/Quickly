@@ -472,5 +472,3 @@ async def recalculate_campaign_classic(
     except Exception:
         await db.rollback()
         raise
-
-
