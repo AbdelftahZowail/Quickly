@@ -571,7 +571,7 @@ Paged form of the same selection. Query: the same filters plus `page` (default 1
 | `custom_data` | **Full responses only** (`GET /api/leads/{id}` or the default list; omitted with `fields=lean`): object of custom template fields |
 | `pre_send_decision` | **Full responses only:** `allow`, `hold`, `deny`, `error_allow`, `error_hold`, or `null` when the pre-send hook has not been asked (see [PRE_SEND_HOOK.md](PRE_SEND_HOOK.md)) |
 | `pre_send_check` | **Full responses only:** details of that decision: `reason`, `reference`, `error`, `checked_at`, `retry_at`, `host`; `null` until asked |
-| `interactions` | **Full responses only:** merged timeline of outbound sends and inbound mirrored messages / reply markers (see below). Empty in lean rows. |
+| `interactions` | **Full responses only:** merged timeline for this lead's address — Quickly sends (`kind: sent`), other mail synced from the connected Gmail/Office 365 inboxes where the address appears in From/To (Cc applies to Gmail) (`received` or `sent_external`), and reply markers. Each mailbox event carries `channel`, `inbox_id`, `message_id` and `thread_id`. The unpaginated list applies mailbox matching to at most 200 leads per response; `GET /api/leads/{id}` is authoritative. Empty in lean rows. |
 
 #### `GET /api/leads/export`
 
@@ -672,7 +672,7 @@ Mark a lead as having replied to a specific campaign (stop-on-reply bookkeeping)
 
 #### `GET /api/leads/{id}`
 
-Get one lead with full **`campaigns`** array (same shape as list) plus **`interactions`**: chronologically sorted events with `direction` (`outbound` \| `inbound`), `kind` (`sent` \| `received` \| `reply_marker`), `at` (ISO time), and campaign / subject / snippet fields when available.
+Get one lead with full **`campaigns`** array (same shape as list) plus **`interactions`**: chronologically sorted events with `direction` (`outbound` \| `inbound`), `kind` (`sent` \| `sent_external` \| `received` \| `reply_marker`), `at` (ISO time), `channel` (`quickly` \| `gmail` \| `office365`), `inbox_id` / `message_id` / `thread_id` when available, and campaign / subject / snippet fields when available.
 
 #### `PATCH /api/leads/{id}`
 

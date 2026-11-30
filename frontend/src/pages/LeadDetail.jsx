@@ -18,6 +18,16 @@ export default function LeadDetail() {
   const loading = useLoading();
   const [lead, setLead] = useState(null);
   const [error, setError] = useState(null);
+  const [expandedEvents, setExpandedEvents] = useState(() => new Set());
+
+  const toggleEvent = (index) => {
+    setExpandedEvents((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
 
   const load = useCallback(async () => {
     loading.start();
@@ -69,9 +79,6 @@ export default function LeadDetail() {
           <h1 className="text-2xl font-semibold">{lead.name || lead.email}</h1>
           <p className="text-gray-600 mt-1 font-mono text-sm">{lead.email}</p>
         </div>
-        <Button as={Link} to="/unibox" variant="outline" size="sm">
-          Open Unibox
-        </Button>
       </div>
 
       <div className="flex flex-wrap gap-2 text-sm">
@@ -160,31 +167,104 @@ export default function LeadDetail() {
           Interactions
         </h2>
         <p className="text-xs text-gray-500 mb-3">
-          Outbound sends and inbound messages we can associate (mirrored mail + reply markers). Full threads: Unibox.
+          Outbound sends and inbound messages associated with this lead's address (mirrored mail, mailbox sends and reply markers). Full threads: Unibox.
         </p>
         {lead.interactions?.length ? (
-          <ul className="space-y-3 text-sm">
-            {lead.interactions.map((row, i) => (
-              <li
-                key={`${row.at}-${row.kind}-${i}`}
-                className={`border-l-2 pl-3 ${
-                  row.direction === 'outbound' ? 'border-teal-400' : 'border-violet-400'
-                }`}
-              >
-                <div className="font-medium">
-                  {row.direction === 'outbound' ? 'Sent' : 'Received'}{' '}
-                  {row.kind && row.kind !== 'sent' ? `· ${row.kind.replace(/_/g, ' ')}` : ''}
-                </div>
-                <div className="text-gray-500 text-xs mt-0.5">
-                  {row.campaign_name && <span>{row.campaign_name} · </span>}
-                  {row.subject && <span className="font-medium text-gray-600">{row.subject} · </span>}
-                  {formatDt(row.at)}
-                </div>
-                {row.snippet && (
-                  <p className="text-xs text-gray-600 mt-1 line-clamp-3">{row.snippet}</p>
-                )}
-              </li>
-            ))}
+          <ul className="space-y-2 text-sm">
+            {lead.interactions.map((row, i) => {
+              const open = expandedEvents.has(i);
+              const label =
+                row.kind === 'sent_external'
+                  ? 'Sent from mailbox'
+                  : row.kind === 'reply_marker'
+                    ? 'Reply'
+                    : row.direction === 'outbound'
+                      ? 'Sent'
+                      : 'Received';
+              const thread = row.thread_id
+                ? `/unibox?thread=${encodeURIComponent(row.thread_id)}${row.inbox_id ? `&inbox=${row.inbox_id}` : ''}`
+                : null;
+              return (
+                <li
+                  key={`${row.at}-${row.kind}-${i}`}
+                  className={`rounded-md border border-l-2 border-gray-200 dark:border-gray-700 ${
+                    row.direction === 'outbound' ? 'border-l-teal-400' : 'border-l-violet-400'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleEvent(i)}
+                      aria-expanded={open}
+                      className="flex min-w-0 flex-1 items-start gap-2 rounded-md px-3 py-2.5 text-left hover:bg-gray-50 dark:hover:bg-gray-800/50"
+                    >
+                      <svg
+                        viewBox="0 0 20 20"
+                        fill="currentColor"
+                        aria-hidden="true"
+                        className={`mt-0.5 h-4 w-4 shrink-0 text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}
+                      >
+                        <path d="M7.5 5.5 12 10l-4.5 4.5-1-1L10 10 6.5 6.5z" />
+                      </svg>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="font-medium">{label}</span>
+                          {row.subject && (
+                            <span className="truncate text-gray-600 dark:text-gray-300">{row.subject}</span>
+                          )}
+                        </span>
+                        <span className="mt-0.5 block text-xs text-gray-500">
+                          {row.campaign_name ? `${row.campaign_name} · ` : ''}
+                          {formatDt(row.at)}
+                        </span>
+                      </span>
+                    </button>
+                    {thread && (
+                      <Link
+                        to={thread}
+                        className="mr-3 mt-2.5 shrink-0 whitespace-nowrap text-xs font-medium text-teal-600 hover:underline"
+                      >
+                        Unibox ↗
+                      </Link>
+                    )}
+                  </div>
+                  {open && (
+                    <div className="border-t border-gray-100 px-3 py-2.5 dark:border-gray-800">
+                      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-gray-500 sm:grid-cols-4">
+                        <div>
+                          <dt>Channel</dt>
+                          <dd className="text-gray-700 dark:text-gray-200">{row.channel || 'Quickly'}</dd>
+                        </div>
+                        <div>
+                          <dt>Campaign</dt>
+                          <dd className="text-gray-700 dark:text-gray-200">{row.campaign_name || '—'}</dd>
+                        </div>
+                        <div>
+                          <dt>When</dt>
+                          <dd className="text-gray-700 dark:text-gray-200">{formatDt(row.at)}</dd>
+                        </div>
+                        <div className="col-span-2 sm:col-span-1">
+                          <dt>Message</dt>
+                          <dd className="truncate font-mono" title={row.message_id || ''}>
+                            {row.message_id || '—'}
+                          </dd>
+                        </div>
+                      </dl>
+                      {row.snippet && (
+                        <p className="mt-2 whitespace-pre-wrap text-xs text-gray-600 dark:text-gray-300">
+                          {row.snippet}
+                        </p>
+                      )}
+                      {thread && (
+                        <Link to={thread} className="mt-2 inline-block text-xs font-medium text-teal-600 hover:underline">
+                          Open in Unibox →
+                        </Link>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="text-gray-500 text-sm">No interaction history yet.</p>

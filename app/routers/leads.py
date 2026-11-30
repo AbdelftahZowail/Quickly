@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import logging
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -21,6 +22,7 @@ from app.models import (
     CampaignLead,
     EmailLog,
     GmailMessage,
+    Inbox,
     Lead,
     LeadReply,
     LeadUnsubscribeToken,
@@ -289,14 +291,177 @@ async def _reset_all_enrollments_for_lead(db: AsyncSession, lead_id: int) -> Non
         cl.sending_paused = False
 
 
+_EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.IGNORECASE)
+_EXTERNAL_MAIL_CHUNK = 40
+# The unpaginated list endpoint can carry thousands of leads; address matching
+# is a scan per chunk, so it is only done for small batches. The single-lead
+# timeline always runs it.
+_EXTERNAL_MAIL_BATCH_LIMIT = 200
+
+
+def _emails_in(value: str) -> set[str]:
+    return {m.group(0).strip().lower() for m in _EMAIL_RE.finditer(value or "")}
+
+
+def _like_contains(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _normalise_message_id(value: str | None) -> str:
+    return (value or "").strip().strip("<>").strip().lower()
+
+
+def _gmail_event(msg: GmailMessage, direction: str, kind: str, subject: str) -> dict:
+    at = None
+    if msg.internal_date is not None:
+        at = datetime.utcfromtimestamp(int(msg.internal_date) / 1000.0).isoformat() + "Z"
+    return {
+        "direction": direction,
+        "kind": kind,
+        "channel": "gmail",
+        "at": at or (msg.updated_at.isoformat() if msg.updated_at else None),
+        "inbox_id": msg.inbox_id,
+        "message_id": msg.message_id,
+        "thread_id": msg.thread_id,
+        "subject": subject,
+        "snippet": (msg.snippet or "")[:500],
+    }
+
+
+def _o365_event(msg: Office365Message, direction: str, kind: str) -> dict:
+    return {
+        "direction": direction,
+        "kind": kind,
+        "channel": "office365",
+        "at": msg.received_at.isoformat() if msg.received_at else None,
+        "inbox_id": msg.inbox_id,
+        "message_id": msg.message_id,
+        "thread_id": msg.conversation_id,
+        "subject": msg.subject or "",
+        "snippet": (msg.body_plain or msg.body_html or "")[:500],
+    }
+
+
+async def _external_mail_events(
+    db: AsyncSession,
+    email_to_leads: dict[str, list[int]],
+    sent_message_ids: dict[int, set[str]],
+) -> dict[int, list[dict]]:
+    """Synced mailbox messages whose From/To/Cc mentions a lead.
+
+    Matches by address rather than by thread, so mail sent or received outside
+    Quickly's own sequences still appears. Messages already represented by an
+    ``EmailLog`` row are skipped by Message-Id.
+    """
+    events: dict[int, list[dict]] = {}
+    emails = [e for e in email_to_leads if e]
+    if not emails:
+        return events
+
+    from app.unibox import _header_value
+
+    inbox_rows = await db.execute(
+        select(Inbox.email)
+    )
+    inbox_emails = {(row[0] or "").strip().lower() for row in inbox_rows.all() if row[0]}
+
+    def classify(email: str, senders: set[str], recipients: set[str]) -> tuple[str, str] | None:
+        if email in senders:
+            return "inbound", "received"
+        if email in recipients:
+            # A connected inbox sending to the lead is a manual send; a third
+            # party sending with the lead in To/Cc is inbound mail for the lead.
+            if senders & inbox_emails:
+                return "outbound", "sent_external"
+            return "inbound", "received"
+        return None
+
+    seen: set[tuple[int, str, str]] = set()
+
+    def add(lead_id: int, msg_id: str, channel: str, event: dict) -> None:
+        if msg_id and msg_id in sent_message_ids.get(lead_id, ()):
+            return
+        key = (lead_id, channel, msg_id or f"{event.get('thread_id')}|{event.get('at')}")
+        if key in seen:
+            return
+        seen.add(key)
+        events.setdefault(lead_id, []).append(event)
+
+    for start in range(0, len(emails), _EXTERNAL_MAIL_CHUNK):
+        chunk = emails[start : start + _EXTERNAL_MAIL_CHUNK]
+
+        gm_rows = await db.execute(
+            select(GmailMessage).where(
+                or_(
+                    *[
+                        GmailMessage.headers_json.ilike(_like_contains(e), escape="\\")
+                        for e in chunk
+                    ]
+                )
+            )
+        )
+        for msg in gm_rows.scalars().all():
+            headers = msg.headers_json or "[]"
+            senders = _emails_in(_header_value(headers, "From"))
+            recipients = _emails_in(_header_value(headers, "To")) | _emails_in(
+                _header_value(headers, "Cc")
+            )
+            subject = _header_value(headers, "Subject") or ""
+            msg_id = _normalise_message_id(_header_value(headers, "Message-Id"))
+            for email in chunk:
+                classified = classify(email, senders, recipients)
+                if classified is None:
+                    continue
+                direction, kind = classified
+                event = _gmail_event(msg, direction, kind, subject)
+                for lead_id in email_to_leads[email]:
+                    add(lead_id, msg_id, "gmail", event)
+
+        o365_rows = await db.execute(
+            select(Office365Message).where(
+                or_(
+                    func.lower(Office365Message.from_address).in_(chunk),
+                    *[
+                        Office365Message.to_addresses.ilike(_like_contains(e), escape="\\")
+                        for e in chunk
+                    ],
+                )
+            )
+        )
+        for msg in o365_rows.scalars().all():
+            senders = _emails_in(msg.from_address or "")
+            try:
+                raw = json.loads(msg.to_addresses or "[]")
+            except (TypeError, ValueError):
+                raw = []
+            recipients: set[str] = set()
+            for item in raw if isinstance(raw, list) else []:
+                if isinstance(item, dict):
+                    item = item.get("address") or item.get("email") or ""
+                recipients |= _emails_in(str(item))
+            msg_id = _normalise_message_id(msg.internet_message_id) or _normalise_message_id(msg.message_id)
+            for email in chunk:
+                classified = classify(email, senders, recipients)
+                if classified is None:
+                    continue
+                direction, kind = classified
+                event = _o365_event(msg, direction, kind)
+                for lead_id in email_to_leads[email]:
+                    add(lead_id, msg_id, "office365", event)
+
+    return events
+
+
 async def _fetch_lead_interactions(db: AsyncSession, lead_id: int) -> list[dict]:
-    """Merge outbound EmailLog rows with inbound mirrored messages (Gmail / O365)."""
+    """Merge outbound EmailLog rows with mailbox messages that mention the lead."""
     res = await db.execute(select(Lead).where(Lead.id == lead_id))
     lead = res.scalar_one_or_none()
     if not lead:
         return []
 
     events: list[dict] = []
+    sent_ids: set[str] = set()
 
     log_rows = await db.execute(
         select(EmailLog, Campaign.name, Campaign.public_id)
@@ -305,77 +470,31 @@ async def _fetch_lead_interactions(db: AsyncSession, lead_id: int) -> list[dict]
         .order_by(EmailLog.sent_at.asc())
     )
     for el, cname, pub in log_rows.all():
+        if el.message_id:
+            sent_ids.add(_normalise_message_id(el.message_id))
         events.append(
             {
                 "direction": "outbound",
                 "kind": "sent",
+                "channel": "quickly",
                 "at": el.sent_at.isoformat(),
                 "campaign_id": el.campaign_id,
                 "campaign_name": cname,
                 "campaign_public_id": pub,
                 "subject": el.subject or "",
                 "sequence_index": el.sequence_index,
+                "inbox_id": el.inbox_id,
+                "message_id": el.message_id,
+                "thread_id": el.thread_id,
             }
         )
 
-    th_rows = await db.execute(
-        select(EmailLog.thread_id)
-        .where(
-            EmailLog.lead_id == lead_id,
-            EmailLog.thread_id.isnot(None),
-            EmailLog.thread_id != "",
-        )
-        .distinct()
-    )
-    thread_ids = [r[0] for r in th_rows.all()]
     lead_em = (lead.email or "").strip().lower()
-
-    if thread_ids and lead_em:
-        from app.unibox import _extract_email_only, _header_value
-
-        gm_res = await db.execute(
-            select(GmailMessage).where(GmailMessage.thread_id.in_(thread_ids))
+    if lead_em:
+        external = await _external_mail_events(
+            db, {lead_em: [lead.id]}, {lead.id: sent_ids}
         )
-        for msg in gm_res.scalars().all():
-            try:
-                from_a = _extract_email_only(_header_value(msg.headers_json or "[]", "From"))
-            except Exception:
-                from_a = ""
-            if (from_a or "").strip().lower() != lead_em:
-                continue
-            subj = _header_value(msg.headers_json or "[]", "Subject") or ""
-            ts = None
-            if msg.internal_date is not None:
-                ts = datetime.utcfromtimestamp(int(msg.internal_date) / 1000.0).isoformat() + "Z"
-            events.append(
-                {
-                    "direction": "inbound",
-                    "kind": "received",
-                    "channel": "gmail",
-                    "at": ts or (msg.updated_at.isoformat() if msg.updated_at else None),
-                    "thread_id": msg.thread_id,
-                    "subject": subj,
-                    "snippet": (msg.snippet or "")[:500],
-                }
-            )
-
-        o365_res = await db.execute(
-            select(Office365Message).where(Office365Message.conversation_id.in_(thread_ids))
-        )
-        for msg in o365_res.scalars().all():
-            if (msg.from_address or "").strip().lower() != lead_em:
-                continue
-            events.append(
-                {
-                    "direction": "inbound",
-                    "kind": "received",
-                    "channel": "office365",
-                    "at": msg.received_at.isoformat() if msg.received_at else None,
-                    "thread_id": msg.conversation_id,
-                    "subject": msg.subject or "",
-                    "snippet": (msg.body_plain or msg.body_html or "")[:500],
-                }
-            )
+        events.extend(external.get(lead.id, []))
 
     lr_rows = await db.execute(
         select(LeadReply, Campaign.name, Campaign.public_id)
@@ -411,6 +530,7 @@ async def _fetch_lead_interactions_batch(
     email_map = {lid: (lead.email or "").strip().lower() for lid, lead in leads.items()}
 
     events_map: dict[int, list[dict]] = {lid: [] for lid in lead_ids}
+    sent_ids_map: dict[int, set[str]] = {}
 
     log_rows = await db.execute(
         select(EmailLog, Campaign.name, Campaign.public_id)
@@ -419,82 +539,33 @@ async def _fetch_lead_interactions_batch(
         .order_by(EmailLog.sent_at.asc())
     )
     for el, cname, pub in log_rows.all():
+        if el.message_id:
+            sent_ids_map.setdefault(el.lead_id, set()).add(_normalise_message_id(el.message_id))
         events_map[el.lead_id].append(
             {
                 "direction": "outbound",
                 "kind": "sent",
+                "channel": "quickly",
                 "at": el.sent_at.isoformat(),
                 "campaign_id": el.campaign_id,
                 "campaign_name": cname,
                 "campaign_public_id": pub,
                 "subject": el.subject or "",
                 "sequence_index": el.sequence_index,
+                "inbox_id": el.inbox_id,
+                "message_id": el.message_id,
+                "thread_id": el.thread_id,
             }
         )
 
-    th_res = await db.execute(
-        select(EmailLog.lead_id, EmailLog.thread_id)
-        .where(
-            EmailLog.lead_id.in_(lead_ids),
-            EmailLog.thread_id.isnot(None),
-            EmailLog.thread_id != "",
-        )
-        .distinct()
-    )
-    tid_to_leads: dict[str, list[int]] = {}
-    for lid, tid in th_res.all():
-        tid_to_leads.setdefault(tid, []).append(lid)
-    all_thread_ids = list(tid_to_leads.keys())
-
-    if all_thread_ids:
-        from app.unibox import _extract_email_only, _header_value
-
-        gm_res = await db.execute(
-            select(GmailMessage).where(GmailMessage.thread_id.in_(all_thread_ids))
-        )
-        for msg in gm_res.scalars().all():
-            try:
-                from_a = _extract_email_only(_header_value(msg.headers_json or "[]", "From"))
-            except Exception:
-                from_a = ""
-            from_a = (from_a or "").strip().lower()
-            for lid in tid_to_leads.get(msg.thread_id, []):
-                if from_a == email_map.get(lid, ""):
-                    subj = _header_value(msg.headers_json or "[]", "Subject") or ""
-                    ts = None
-                    if msg.internal_date is not None:
-                        ts = datetime.utcfromtimestamp(int(msg.internal_date) / 1000.0).isoformat() + "Z"
-                    events_map[lid].append(
-                        {
-                            "direction": "inbound",
-                            "kind": "received",
-                            "channel": "gmail",
-                            "at": ts or (msg.updated_at.isoformat() if msg.updated_at else None),
-                            "thread_id": msg.thread_id,
-                            "subject": subj,
-                            "snippet": (msg.snippet or "")[:500],
-                        }
-                    )
-                    break
-
-        o365_res = await db.execute(
-            select(Office365Message).where(Office365Message.conversation_id.in_(all_thread_ids))
-        )
-        for msg in o365_res.scalars().all():
-            for lid in tid_to_leads.get(msg.conversation_id, []):
-                if (msg.from_address or "").strip().lower() == email_map.get(lid, ""):
-                    events_map[lid].append(
-                        {
-                            "direction": "inbound",
-                            "kind": "received",
-                            "channel": "office365",
-                            "at": msg.received_at.isoformat() if msg.received_at else None,
-                            "thread_id": msg.conversation_id,
-                            "subject": msg.subject or "",
-                            "snippet": (msg.body_plain or msg.body_html or "")[:500],
-                        }
-                    )
-                    break
+    if len(lead_ids) <= _EXTERNAL_MAIL_BATCH_LIMIT:
+        email_to_leads: dict[str, list[int]] = {}
+        for lid, email in email_map.items():
+            if email:
+                email_to_leads.setdefault(email, []).append(lid)
+        external = await _external_mail_events(db, email_to_leads, sent_ids_map)
+        for lid, rows in external.items():
+            events_map.setdefault(lid, []).extend(rows)
 
     lr_rows = await db.execute(
         select(LeadReply, Campaign.name, Campaign.public_id)

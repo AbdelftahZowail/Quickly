@@ -47,6 +47,7 @@ THREAD_HYDRATION_COMMIT_INTERVAL = 3
 GMAIL_METADATA_HEADERS = [
     "From",
     "To",
+    "Cc",
     "Subject",
     "Date",
     "Message-Id",
