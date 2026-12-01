@@ -77,7 +77,7 @@ async def click_redirect(
     return RedirectResponse(url=dest, status_code=302)
 
 
-@router.get("/u/{token}", include_in_schema=False)
+@router.api_route("/u/{token}", methods=["GET", "POST"], include_in_schema=False)
 async def unsubscribe(
     token: str,
     db: AsyncSession = Depends(get_db),
