@@ -107,12 +107,14 @@ Return the currently authenticated user.
 **Response:**
 
 ```json
-{ "id": 1, "username": "admin", "email": "admin@example.com", "role": "admin", "is_active": true, "created_at": "2026-03-01T00:00:00Z" }
+{ "id": 1, "username": "admin", "email": "admin@example.com", "role": "admin", "is_active": true, "has_password": true, "created_at": "2026-03-01T00:00:00Z" }
 ```
+
+`has_password` is `false` for accounts that only sign in with Google or Microsoft.
 
 ### `PUT /api/auth/change-password`
 
-Change the current user's password.
+Change the current user's password. In the UI this is under Settings → General → Account & Security.
 
 **Body:** `{ "current_password": "...", "new_password": "..." }`
 

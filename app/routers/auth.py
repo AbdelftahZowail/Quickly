@@ -182,6 +182,7 @@ class UserResponse(BaseModel):
     email: str
     role: str
     is_active: bool
+    has_password: bool
     created_at: datetime
 
     class Config:
