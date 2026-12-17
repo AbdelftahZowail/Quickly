@@ -18,6 +18,7 @@ import { useSystemHealth } from '../context/SystemHealthContext';
 import { Button } from '../components/ui/Button';
 import { FileUploadArea } from '../components/ui/FileUploadArea';
 import { Card } from '../components/ui/Card';
+import ChangePasswordForm from '../components/ChangePasswordForm';
 import Markdown from '../components/Markdown';
 import EmailVerificationSettings from '../components/EmailVerificationSettings';
 
@@ -1052,6 +1053,8 @@ export default function Settings() {
                 <span className="font-medium">{user.username}</span>
                 <span className="ml-2 text-xs px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 uppercase">{user.role}</span>
               </div>
+
+              {user.has_password && <ChangePasswordForm username={user.username} />}
 
               <Button size="sm" variant="outline" onClick={logout}>Log Out</Button>
             </div>

@@ -70,6 +70,11 @@ class User(Base):
     notification_config = relationship("EmailNotificationConfig", back_populates="user", uselist=False, cascade="all, delete-orphan")
     notifications = relationship("Notification", back_populates="user", cascade="all, delete-orphan", order_by="Notification.created_at.desc()")
 
+    @property
+    def has_password(self) -> bool:
+        """False for accounts that only sign in through Google or Microsoft."""
+        return bool(self.password_hash)
+
 
 class APIKey(Base):
     """HMAC-SHA256 hashed API keys for programmatic access.
