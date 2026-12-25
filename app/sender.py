@@ -1016,6 +1016,17 @@ def _log_office365_call(
     _append_mail_log(_O365_LOG_PATH, entry)
 
 
+# Graph error codes that mean the address itself was refused.
+_GRAPH_RECIPIENT_ERRORS = {"ErrorInvalidRecipients"}
+
+
+def _graph_error_code(body: str) -> str:
+    try:
+        return str(json.loads(body)["error"]["code"])
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
 def _send_via_office365(
     to_email: str,
     subject: str,
@@ -1108,6 +1119,16 @@ def _send_via_office365(
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.getcode(), r.read()
 
+    def _delete_draft(message_id: str) -> None:
+        """Best effort, so retries do not pile up drafts in the mailbox."""
+        try:
+            _do_json(
+                f"https://graph.microsoft.com/v1.0/me/messages/{message_id}", b"", method="DELETE"
+            )
+        except Exception:
+            log.warning("Office 365: could not delete an unsent reply draft", exc_info=True)
+
+    draft_id: Optional[str] = None
     send_time = time_provider.utcnow()
     _log_office365_call(to_email, from_email, subject, conversation_id=conversation_id)
 
@@ -1195,11 +1216,38 @@ def _send_via_office365(
         )
         log.error("Office 365 Graph API error %s: %s", status_code, err_body[:300])
 
-        if status_code == 400:
-            return SendFailure(
-                error_type="bounce",
-                message=f"Microsoft rejected the message (400): {err_body[:300]}",
-            )
+        if status_code in (400, 404):
+            if draft_id:
+                _delete_draft(draft_id)
+            if _graph_error_code(err_body) in _GRAPH_RECIPIENT_ERRORS:
+                return SendFailure(
+                    error_type="invalid_recipient",
+                    message=f"Microsoft rejected the recipient ({status_code}): {err_body[:300]}",
+                )
+            if use_reply_api:
+                # The original message is gone or the draft was refused.  Send
+                # without it; In-Reply-To/References still thread for most clients.
+                log.warning("Office 365 reply failed (%s); sending without the reply draft", status_code)
+                return _send_via_office365(
+                    to_email=to_email,
+                    subject=subject,
+                    body=body,
+                    from_email=from_email,
+                    from_name=from_name,
+                    reply_to_msg_id=reply_to_msg_id,
+                    references=references,
+                    is_html=is_html,
+                    office365_account=office365_account,
+                    conversation_id=conversation_id,
+                    list_unsubscribe_url=list_unsubscribe_url,
+                    list_unsubscribe_one_click=list_unsubscribe_one_click,
+                    office365_client_id=office365_client_id,
+                    office365_client_secret=office365_client_secret,
+                    office365_tenant_id=office365_tenant_id,
+                    retry_on_auth_fail=retry_on_auth_fail,
+                )
+            # A request problem, not a bad address: keep the lead and retry.
+            return None
         if status_code in (401, 403):
             if retry_on_auth_fail and office365_account.refresh_token:
                 _cid = office365_client_id or settings.office365_client_id
@@ -1230,11 +1278,6 @@ def _send_via_office365(
             return SendFailure(
                 error_type=err_type,
                 message=f"Microsoft auth/permission error ({status_code}): {err_body[:300]}",
-            )
-        if status_code == 404:
-            return SendFailure(
-                error_type="invalid_recipient",
-                message=f"Microsoft 404 — resource not found: {err_body[:300]}",
             )
         # 429 / 5xx are transient
         return None
