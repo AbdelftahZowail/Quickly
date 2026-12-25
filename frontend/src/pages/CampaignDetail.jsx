@@ -2483,7 +2483,7 @@ function VariablesGuide() {
   const VARIABLES = [
     { v: '{{name}}', hint: 'Lead name' },
     { v: '{{email}}', hint: 'Lead email' },
-    { v: '{{unsubscribe_link}}', hint: 'One-click unsubscribe URL' },
+    { v: '{{unsubscribe_link}}', hint: 'Unsubscribe page URL' },
     {
       v: '{{random: a | b}}',
       hint: 'One option is picked at random per email. Options can include variables, e.g. {{random: Hi {{name}} | Hey there}}',

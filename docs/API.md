@@ -1776,7 +1776,7 @@ Email bodies support Jinja2-style template substitution:
 | `{{email}}` | Lead email |
 | `{{company}}` | `custom_data.company` |
 | `{{*}}` | Any key from lead's `custom_data` |
-| `{{unsubscribe_link}}` | Auto-generated one-click unsubscribe URL |
+| `{{unsubscribe_link}}` | Auto-generated unsubscribe URL (opens a page with an Unsubscribe button) |
 | `{{random: a \| b \| c}}` | Picks one option at random per received email |
 
 Template variables are also rendered in the **inbox display name** (the `From:` name) for campaign sends — e.g. an inbox display name of `{{name}} at Acme` produces `Jane Doe at Acme`.

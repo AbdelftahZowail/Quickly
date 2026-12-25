@@ -513,8 +513,9 @@ class LeadUnsubscribeToken(Base):
     """Stores a persistent unsubscribe token for each (lead, campaign) pair.
 
     The token is embedded in the ``{{unsubscribe_link}}`` placeholder and
-    in the ``List-Unsubscribe`` header.  Hitting ``GET /u/<token>`` marks the
-    lead as unsubscribed and removes their remaining queue slots.
+    in the ``List-Unsubscribe`` header.  ``POST /u/<token>`` marks the
+    lead as unsubscribed and removes their remaining queue slots; ``GET`` only
+    shows the page that asks.
     """
     __tablename__ = "lead_unsubscribe_token"
     __table_args__ = (UniqueConstraint("lead_id", "campaign_id", name="uq_lead_campaign_unsubscribe"),)
@@ -1070,5 +1071,5 @@ WEBHOOK_EVENT_TYPES = [
     "daily_limit",         # An inbox hit its daily sending limit
     "rate_limit",          # A rate limit violation was detected
     "token_expired",       # OAuth refresh or SMTP/IMAP login failed (see data.provider/error_type)
-    "inbox.send_failing",  # An SMTP inbox failed to send repeatedly (see data.last_send_error)
+    "inbox.send_failing",  # An inbox cannot send (see data.last_send_error)
 ]
