@@ -117,8 +117,9 @@ def build_notification(event_type: str, data: dict[str, Any]) -> dict[str, Any]:
         if data.get("retry_on"):
             title = f"An email was refused — {inbox_email}"
             message = (
-                f"The mail provider refused one email from **{inbox_email}**: *{error}*. "
-                f"The lead was kept and the email will be retried on {data['retry_on']}."
+                f"The mail provider refused an email from **{inbox_email}**: *{error}*. "
+                f"The lead was kept and the email will be retried on {data['retry_on']}. "
+                f"Other refusals from this inbox today are handled the same way without an alert."
             )
     elif event_type == "token_expired":
         inbox_email = data.get("inbox_email") or "an inbox"

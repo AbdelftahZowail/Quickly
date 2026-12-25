@@ -229,28 +229,99 @@ async def test_asap_never_sends_an_unwritten_custom_email(session, monkeypatch):
     assert len(sends) == 1
 
 
-@pytest.mark.asyncio
-async def test_rejected_request_keeps_the_lead_and_waits_a_day(session, monkeypatch):
-    """Issue #31: a refused request is not a bounce, and must not retry every scan."""
+def _refuse(monkeypatch, session):
     from app.sender import SendFailure
 
-    inbox, campaign = await _setup(session)
-    campaign.sending_days = [0, 2]  # NOW is a Monday
-    lead, slot = await _add_slot(
-        session, campaign, inbox, email="rejected@test.com", scheduled_date=NOW
-    )
     events: list[tuple[str, dict]] = []
     _patch_jobs(monkeypatch, session, [], events)
+    jobs_mod._rejected_send_alerted.clear()
     monkeypatch.setattr(
         jobs_mod, "send_email", lambda **_k: SendFailure("request_rejected", "nope")
     )
-    await jobs_mod.send_slot_job(slot.id)
+    return events
 
-    await session.refresh(slot)
-    assert slot.scheduled_date == NOW + timedelta(days=2)
-    assert [event for event, _data in events] == ["inbox.send_failing"]
-    assert (await session.scalar(select(func.count(EmailLog.id)))) == 0
+
+async def _dates(session, slot):
+    from app.models import QueueSlot
+
+    rows = await session.execute(
+        select(QueueSlot.scheduled_date)
+        .where(QueueSlot.campaign_lead_id == slot.campaign_lead_id)
+        .order_by(QueueSlot.sequence_index)
+    )
+    return list(rows.scalars().all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job", ["slot", "scan"])
+async def test_rejected_request_keeps_the_lead_and_waits_a_day(session, monkeypatch, job):
+    """Issue #31: a refused request is not a bounce, and must not retry every scan."""
     from app.models import CampaignLead
 
-    enrollment = await session.get(CampaignLead, slot.campaign_lead_id)
+    inbox, campaign = await _setup(session)
+    campaign.sending_days = [0, 2, 3]  # NOW is a Monday
+    _lead, slot = await _add_slot(
+        session, campaign, inbox, email="rejected@test.com", scheduled_date=NOW
+    )
+    # Due before the refused step's new time, so it has to move too.
+    await make_queue_slot(
+        session, slot.campaign_lead_id, inbox.id, sequence_index=1,
+        scheduled_date=NOW + timedelta(days=2, minutes=-30),
+    )
+    events = _refuse(monkeypatch, session)
+    slot_id, cl_id = slot.id, slot.campaign_lead_id
+    if job == "slot":
+        await jobs_mod.send_slot_job(slot_id)
+    else:
+        await jobs_mod.run_send_job()
+
+    assert await _dates(session, slot) == [
+        NOW + timedelta(days=2), NOW + timedelta(days=3, minutes=-30)
+    ]
+    assert [event for event, _data in events] == ["inbox.send_failing"]
+    assert events[0][1]["retry_on"] == "2026-03-04"
+    assert (await session.scalar(select(func.count(EmailLog.id)))) == 0
+    enrollment = await session.get(CampaignLead, cl_id)
     assert enrollment.enrollment_status == "active"
+
+
+@pytest.mark.asyncio
+async def test_rejected_request_moves_an_overdue_slot_past_today_and_alerts_once(
+    session, monkeypatch
+):
+    inbox, campaign = await _setup(session)
+    slots = []
+    for index in range(3):
+        _lead, slot = await _add_slot(
+            session, campaign, inbox, email=f"late{index}@test.com",
+            scheduled_date=NOW - timedelta(days=5),
+        )
+        slots.append(slot)
+    await make_queue_slot(
+        session, slots[0].campaign_lead_id, inbox.id, sequence_index=1,
+        scheduled_date=NOW - timedelta(days=2),
+    )
+    events = _refuse(monkeypatch, session)
+    for slot in slots:
+        await jobs_mod.send_slot_job(slot.id)
+
+    assert await _dates(session, slots[0]) == [NOW + timedelta(days=1), NOW + timedelta(days=2)]
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_request_keeps_the_local_time_across_dst(session, monkeypatch):
+    from app import queue_logic
+
+    inbox, campaign = await _setup(session)
+    campaign.timezone = "America/New_York"
+    # Saturday 10:00 EST; clocks change on Sunday, March 8.
+    _lead, slot = await _add_slot(
+        session, campaign, inbox, email="dst@test.com",
+        scheduled_date=datetime(2026, 3, 7, 15, 0),
+    )
+    _refuse(monkeypatch, session)
+    monkeypatch.setattr(queue_logic, "_campaign_now", lambda _c: datetime(2026, 3, 7, 10, 0))
+    await jobs_mod._postpone_rejected_send(session, slot, campaign, inbox, "nope")
+
+    assert await _dates(session, slot) == [datetime(2026, 3, 8, 14, 0)]

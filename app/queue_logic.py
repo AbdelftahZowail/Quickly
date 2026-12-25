@@ -216,12 +216,17 @@ def _to_utc_naive(naive_dt: datetime, campaign) -> datetime:
     return naive_dt
 
 
-def _utc_to_campaign_date(dt: datetime, campaign) -> date:
-    """Campaign-local date of a stored naive-UTC datetime."""
+def _utc_to_campaign_local(dt: datetime, campaign) -> datetime:
+    """Campaign-local naive time of a stored naive-UTC datetime."""
     tz = _get_tz(getattr(campaign, "timezone", None))
     if tz is None:
-        return dt.date()
-    return dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(tz).date()
+        return dt
+    return dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(tz).replace(tzinfo=None)
+
+
+def _utc_to_campaign_date(dt: datetime, campaign) -> date:
+    """Campaign-local date of a stored naive-UTC datetime."""
+    return _utc_to_campaign_local(dt, campaign).date()
 
 
 def _utc_bounds_for_campaign_day(day: date, campaign) -> tuple:

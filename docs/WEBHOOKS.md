@@ -349,6 +349,28 @@ Fires when the next scheduled slot would violate the `wait_minutes_between` cool
 }
 ```
 
+### `inbox.send_failing`
+
+Fires when an inbox keeps failing to send. With `retry_on`, the provider refused a single email instead: the lead is kept, its remaining steps move on by a sending day, and the email is retried on that date. Refusals fire at most once per inbox per day.
+
+```json
+{
+  "event": "inbox.send_failing",
+  "timestamp": "2026-12-25T10:00:00Z",
+  "data": {
+    "inbox_id": 3,
+    "inbox_email": "sales@yourdomain.com",
+    "provider": "office365",
+    "consecutive_failures": 1,
+    "last_send_error": "Microsoft rejected the request (400): ...",
+    "retry_on": "2026-12-28",
+    "timestamp": "2026-12-25T10:00:00Z"
+  }
+}
+```
+
+---
+
 ### `token_expired`
 
 Fires when an inbox credential fails permanently:

@@ -12,7 +12,7 @@ import re
 import secrets
 from datetime import datetime, date, time, timedelta
 from email.utils import make_msgid
-from sqlalchemy import delete, select, func
+from sqlalchemy import delete, select, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 try:
@@ -153,19 +153,57 @@ async def _alert_repeated_send_failure(
     )
 
 
+# inbox_id -> campaign day an "email refused" alert last went out.
+_rejected_send_alerted: dict[int, date] = {}
+
+
 async def _postpone_rejected_send(
     session: AsyncSession, slot: QueueSlot, campaign: Campaign, inbox: Inbox, message: str
 ) -> None:
-    """Retry on the next sending day and tell the operator.
+    """Move the lead's remaining steps on by a sending day and tell the operator.
 
     The provider refused the request, not the address, so the lead keeps its
-    place.  Retrying every scan would repeat the same refusal all day.
+    place.  Retrying every scan would repeat the same refusal all day.  Later
+    steps move too: a follow-up must not overtake the refused email.
     """
-    from app.queue_logic import _campaign_now, next_business_date
+    from app.queue_logic import (
+        _campaign_now,
+        _to_utc_naive,
+        _utc_to_campaign_local,
+        next_business_date,
+    )
 
     today = _campaign_now(campaign).date()
-    next_day = next_business_date(today, campaign.sending_days or [0, 1, 2, 3, 4], 1)
-    slot.scheduled_date += next_day - today
+    sending_days = campaign.sending_days or [0, 1, 2, 3, 4]
+    rows = (
+        await session.execute(
+            select(QueueSlot.id, QueueSlot.scheduled_date)
+            .where(
+                QueueSlot.campaign_lead_id == slot.campaign_lead_id,
+                QueueSlot.sequence_index >= slot.sequence_index,
+            )
+            .order_by(QueueSlot.sequence_index)
+        )
+    ).all()
+    previous = retry_on = None
+    for slot_id, scheduled in rows:
+        local = _utc_to_campaign_local(scheduled, campaign)
+        day = next_business_date(max(local.date(), today), sending_days, 1)
+        if previous is not None and day <= previous:
+            day = next_business_date(previous, sending_days, 1)
+        previous = day
+        retry_on = retry_on or day
+        # By id: a rebuild may have replaced the row while the email was in flight.
+        await session.execute(
+            update(QueueSlot)
+            .where(QueueSlot.id == slot_id)
+            .values(scheduled_date=_to_utc_naive(datetime.combine(day, local.time()), campaign))
+            .execution_options(synchronize_session=False)
+        )
+
+    if _rejected_send_alerted.get(inbox.id) == today:
+        return
+    _rejected_send_alerted[inbox.id] = today
     await fire_webhook_event(
         session,
         "inbox.send_failing",
@@ -175,7 +213,7 @@ async def _postpone_rejected_send(
             "provider": inbox.provider or "gmail",
             "consecutive_failures": 1,
             "last_send_error": message,
-            "retry_on": next_day.isoformat(),
+            "retry_on": (retry_on or next_business_date(today, sending_days, 1)).isoformat(),
             "timestamp": time_provider.utcnow().isoformat() + "Z",
         },
     )
