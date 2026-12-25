@@ -56,12 +56,13 @@ def test_refused_recipient_is_permanent(graph):
 @pytest.mark.parametrize("status,code", [(400, "ErrorInvalidRequest"), (404, "ErrorItemNotFound")])
 def test_a_request_problem_keeps_the_lead(graph, status, code):
     graph.errors["POST sendMail"] = (status, code)
-    assert _send() is None
+    assert _send().error_type == "request_rejected"
 
 
 @pytest.mark.parametrize("step,status,draft_made", [
     ("POST messages/orig/createReply", 404, False),
     ("PUT messages/draft/$value", 400, True),
+    ("PUT messages/draft/$value", 405, True),
     ("POST messages/draft/send", 400, True),
 ])
 def test_a_failed_reply_draft_falls_back_to_a_plain_send(graph, step, status, draft_made):

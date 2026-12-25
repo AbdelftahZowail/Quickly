@@ -153,6 +153,34 @@ async def _alert_repeated_send_failure(
     )
 
 
+async def _postpone_rejected_send(
+    session: AsyncSession, slot: QueueSlot, campaign: Campaign, inbox: Inbox, message: str
+) -> None:
+    """Retry on the next sending day and tell the operator.
+
+    The provider refused the request, not the address, so the lead keeps its
+    place.  Retrying every scan would repeat the same refusal all day.
+    """
+    from app.queue_logic import _campaign_now, next_business_date
+
+    today = _campaign_now(campaign).date()
+    next_day = next_business_date(today, campaign.sending_days or [0, 1, 2, 3, 4], 1)
+    slot.scheduled_date += next_day - today
+    await fire_webhook_event(
+        session,
+        "inbox.send_failing",
+        {
+            "inbox_id": inbox.id,
+            "inbox_email": inbox.email,
+            "provider": inbox.provider or "gmail",
+            "consecutive_failures": 1,
+            "last_send_error": message,
+            "retry_on": next_day.isoformat(),
+            "timestamp": time_provider.utcnow().isoformat() + "Z",
+        },
+    )
+
+
 async def _pre_send_hook_gate(
     session: AsyncSession, slot: QueueSlot, cl: CampaignLead, lead: Lead, campaign: Campaign
 ) -> bool:
@@ -991,6 +1019,10 @@ async def run_send_job():
                         )
                         # Stop processing this inbox — auth is broken
                         break
+                    elif result.error_type == "request_rejected":
+                        await _postpone_rejected_send(
+                            session, slot, campaign, inbox, result.message
+                        )
                     continue
 
                 if not result:
@@ -1880,6 +1912,8 @@ async def _send_slot_job_unlocked(slot_id: int) -> None:
                 await fire_webhook_event(
                     session, "token_expired", _auth_failure_event_data(inbox, result)
                 )
+            elif result.error_type == "request_rejected":
+                await _postpone_rejected_send(session, slot, campaign, inbox, result.message)
             await session.commit()
             return
 

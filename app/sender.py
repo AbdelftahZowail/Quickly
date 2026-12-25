@@ -63,7 +63,7 @@ class SendFailure:
     Callers should NOT retry the send.  The lead should be marked with the
     appropriate status (e.g. ``bounced``) and remaining queue slots deleted.
     """
-    error_type: str   # "bounce", "invalid_recipient", "permission_denied", "auth_failed"
+    error_type: str   # "bounce", "invalid_recipient", "permission_denied", "auth_failed", "request_rejected"
     message: str
 
     def __bool__(self):
@@ -1017,7 +1017,7 @@ def _log_office365_call(
 
 
 # Graph error codes that mean the address itself was refused.
-_GRAPH_RECIPIENT_ERRORS = {"ErrorInvalidRecipients"}
+_GRAPH_RECIPIENT_ERRORS = {"ErrorInvalidRecipients", "ErrorInvalidSmtpAddress"}
 
 
 def _graph_error_code(body: str) -> str:
@@ -1216,7 +1216,8 @@ def _send_via_office365(
         )
         log.error("Office 365 Graph API error %s: %s", status_code, err_body[:300])
 
-        if status_code in (400, 404):
+        # 408 and 429 are transient; 401 and 403 are handled below.
+        if 400 <= status_code < 500 and status_code not in (401, 403, 408, 429):
             if draft_id:
                 _delete_draft(draft_id)
             if _graph_error_code(err_body) in _GRAPH_RECIPIENT_ERRORS:
@@ -1246,8 +1247,10 @@ def _send_via_office365(
                     office365_tenant_id=office365_tenant_id,
                     retry_on_auth_fail=retry_on_auth_fail,
                 )
-            # A request problem, not a bad address: keep the lead and retry.
-            return None
+            return SendFailure(
+                error_type="request_rejected",
+                message=f"Microsoft rejected the request ({status_code}): {err_body[:300]}",
+            )
         if status_code in (401, 403):
             if retry_on_auth_fail and office365_account.refresh_token:
                 _cid = office365_client_id or settings.office365_client_id

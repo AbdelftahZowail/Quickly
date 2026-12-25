@@ -227,3 +227,30 @@ async def test_asap_never_sends_an_unwritten_custom_email(session, monkeypatch):
 
     await jobs_mod.send_slot_job(written.id)
     assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_request_keeps_the_lead_and_waits_a_day(session, monkeypatch):
+    """Issue #31: a refused request is not a bounce, and must not retry every scan."""
+    from app.sender import SendFailure
+
+    inbox, campaign = await _setup(session)
+    campaign.sending_days = [0, 2]  # NOW is a Monday
+    lead, slot = await _add_slot(
+        session, campaign, inbox, email="rejected@test.com", scheduled_date=NOW
+    )
+    events: list[tuple[str, dict]] = []
+    _patch_jobs(monkeypatch, session, [], events)
+    monkeypatch.setattr(
+        jobs_mod, "send_email", lambda **_k: SendFailure("request_rejected", "nope")
+    )
+    await jobs_mod.send_slot_job(slot.id)
+
+    await session.refresh(slot)
+    assert slot.scheduled_date == NOW + timedelta(days=2)
+    assert [event for event, _data in events] == ["inbox.send_failing"]
+    assert (await session.scalar(select(func.count(EmailLog.id)))) == 0
+    from app.models import CampaignLead
+
+    enrollment = await session.get(CampaignLead, slot.campaign_lead_id)
+    assert enrollment.enrollment_status == "active"
