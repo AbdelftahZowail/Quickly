@@ -193,3 +193,37 @@ async def test_scoped_recalc_enqueued_not_global(monkeypatch):
         ("recalculate_campaign", {"campaign_id": 1}, "recalculate_campaign:1"),
         ("recalculate_campaign", {"campaign_id": 3}, "recalculate_campaign:3"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_asap_never_sends_an_unwritten_custom_email(session, monkeypatch):
+    from app.models import CustomEmailOverride, QueueSlot, Sequence
+
+    inbox, campaign = await _setup(session)
+    campaign.custom_sequence_mode = "asap"
+    step = (await session.execute(select(Sequence))).scalar_one()
+    step.sequence_type = "personalized"
+    step.fallback_body = "Writing aid"
+    _lead, slot = await _add_slot(
+        session, campaign, inbox, email="unwritten@test.com", scheduled_date=NOW
+    )
+    _lead, written = await _add_slot(
+        session, campaign, inbox, email="written@test.com", scheduled_date=NOW
+    )
+    await make_queue_slot(
+        session, slot.campaign_lead_id, inbox.id, sequence_index=1, scheduled_date=NOW
+    )
+    session.add(CustomEmailOverride(
+        campaign_lead_id=written.campaign_lead_id, sequence_id=step.id,
+        subject="Hi", body="Written",
+    ))
+    await session.flush()
+    sends: list[dict] = []
+    _patch_jobs(monkeypatch, session, sends, [])
+
+    await jobs_mod.send_slot_job(slot.id)
+    assert sends == []
+    assert (await session.scalar(select(func.count(QueueSlot.id)))) == 1
+
+    await jobs_mod.send_slot_job(written.id)
+    assert len(sends) == 1

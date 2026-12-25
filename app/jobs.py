@@ -12,7 +12,7 @@ import re
 import secrets
 from datetime import datetime, date, time, timedelta
 from email.utils import make_msgid
-from sqlalchemy import select, func
+from sqlalchemy import delete, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 try:
@@ -1500,6 +1500,21 @@ async def _send_slot_job_unlocked(slot_id: int) -> None:
                     "send_slot_job: Personalized override: slot=%s seq=%s lead=%s",
                     slot.id, sequence.id, lead.id,
                 )
+            elif getattr(campaign, "custom_sequence_mode", "wait_for_all") == "asap":
+                # Later steps must not overtake this one.  Writing the email
+                # queues a recalculation, which adds them all back.
+                log.warning(
+                    "send_slot_job: custom email not written for seq=%s lead=%s, dropping slot %d",
+                    sequence.id, lead.id, slot_id,
+                )
+                await session.execute(
+                    delete(QueueSlot).where(
+                        QueueSlot.campaign_lead_id == cl.id,
+                        QueueSlot.sequence_index >= slot.sequence_index,
+                    )
+                )
+                await session.commit()
+                return
             elif sequence.fallback_subject or sequence.fallback_body:
                 if sequence.fallback_subject:
                     seq_subject = sequence.fallback_subject

@@ -216,6 +216,14 @@ def _to_utc_naive(naive_dt: datetime, campaign) -> datetime:
     return naive_dt
 
 
+def _utc_to_campaign_date(dt: datetime, campaign) -> date:
+    """Campaign-local date of a stored naive-UTC datetime."""
+    tz = _get_tz(getattr(campaign, "timezone", None))
+    if tz is None:
+        return dt.date()
+    return dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(tz).date()
+
+
 def _utc_bounds_for_campaign_day(day: date, campaign) -> tuple:
     """Return naive-UTC (day_start, day_end) that bracket the given campaign-tz date.
 
@@ -476,6 +484,38 @@ async def _check_next_step_fits(
     return False
 
 
+async def _inbox_can_start_on(
+    session: AsyncSession,
+    candidate: Tuple[int, any, int],
+    day: date,
+    sequences: List[Sequence],
+    last_sent_sequence_index: int,
+    campaign: Campaign,
+    now: datetime,
+    cache: Optional[dict] = None,
+) -> bool:
+    """Capacity on *day*, and for today also a send time still ahead of *now*.
+
+    Without the time check a finished day looks free on every inbox that is
+    below its limit, so new leads all lock to those and skip the full one.
+    """
+    if not await _check_next_step_fits(
+        session, day, sequences, [candidate], last_sent_sequence_index, cache
+    ):
+        return False
+    if day != now.date():
+        return True
+    return (
+        await _next_available_send_time_today(
+            session, candidate[0], day,
+            campaign.sending_hours_start or "09:00",
+            campaign.sending_hours_end or "17:00",
+            candidate[2], now, cache, campaign=campaign,
+        )
+        is not None
+    )
+
+
 async def _pick_inbox_with_capacity(
     session: AsyncSession,
     inboxes: List[Tuple[int, int]],  # (inbox_id, max_per_day)
@@ -577,11 +617,16 @@ async def reserve_slots_for_lead(
 
     # Start-day choice for new leads: the first unsent step decides (rule 6);
     # later steps pick their own day as they are placed.
-    if last_sent_sequence_index == -1 and len(to_schedule) > 1:
-        lookahead_attempts = 0
-        max_lookahead_attempts = 30  # Try up to 30 days ahead
+    if last_sent_sequence_index == -1:
+        max_lookahead_attempts = MAX_PLACEMENT_BUSINESS_DAYS
         original_start = current_date
-        
+        # Capacity only shrinks while a shared cache is in use, so days already
+        # found full stay full and the next lead can start after them.
+        resume_key = (
+            "first_open", campaign.id, tuple(sorted(i[0] for i in inboxes)), original_start,
+        )
+        current_date, lookahead_attempts = (cache or {}).get(resume_key, (original_start, 0))
+
         while lookahead_attempts < max_lookahead_attempts:
             fit_found = False
             if locked_inbox_id is not None:
@@ -595,9 +640,9 @@ async def reserve_slots_for_lead(
                 start_idx = campaign_lead_id % len(inboxes)
                 rotated = inboxes[start_idx:] + inboxes[:start_idx]
                 for candidate in rotated:
-                    if await _check_next_step_fits(
-                        session, current_date, sequences, [candidate],
-                        last_sent_sequence_index, cache
+                    if await _inbox_can_start_on(
+                        session, candidate, current_date, sequences,
+                        last_sent_sequence_index, campaign, now, cache
                     ):
                         locked_inbox_id = candidate[0]
                         inboxes = [candidate]
@@ -620,6 +665,8 @@ async def reserve_slots_for_lead(
             current_date = next_business_date(current_date, sending_days, 1)
             lookahead_attempts += 1
         
+        if cache is not None:
+            cache[resume_key] = (current_date, lookahead_attempts)
         if lookahead_attempts >= max_lookahead_attempts:
             # log.warning(
             #     "  -> Lookahead optimization: could not find ideal start date after %d attempts; proceeding anyway",
@@ -893,13 +940,14 @@ async def _get_asap_ready_sequences_for_leads(
     campaign_id: int,
     campaign_leads: list[CampaignLead],
     sequences: list[Sequence],
+    last_sent_by_lead: Optional[dict] = None,
 ) -> dict[int, list[Sequence]]:
-    """For ASAP mode, return per-lead filtered sequences.
+    """For ASAP mode, return the leading steps each lead is ready for.
 
-    Non-personalized sequences are always included.
-    Personalized sequences are included ONLY if the lead has an actual
-    CustomEmailOverride for that specific sequence. Fallback content
-    does NOT count — it is a writing aid, not a sending substitute.
+    The list stops at the first unsent personalized step without a
+    CustomEmailOverride; fallback content does NOT count, it is a writing aid.
+    Later steps wait for it: a slot's sequence_index is the list index, so
+    dropping a step from the middle would send the wrong step.
     """
     from app.models import CustomEmailOverride
 
@@ -924,15 +972,14 @@ async def _get_asap_ready_sequences_for_leads(
 
     result: dict[int, list[Sequence]] = {}
     for cl in campaign_leads:
-        allowed = []
-        for seq in sequences:
-            if getattr(seq, "sequence_type", "standard") != "personalized":
-                allowed.append(seq)
-            else:
-                has_override = seq.id in override_map.get(cl.id, set())
-                if has_override:
-                    allowed.append(seq)
-        result[cl.id] = allowed
+        last_sent = (last_sent_by_lead or {}).get(cl.lead_id, -1)
+        written = override_map.get(cl.id, set())
+        ready = len(sequences)
+        for index, seq in enumerate(sequences):
+            if index > last_sent and seq.id in pers_seq_ids and seq.id not in written:
+                ready = index
+                break
+        result[cl.id] = sequences[:ready]
 
     return result
 
@@ -1126,7 +1173,10 @@ async def reserve_slots_for_new_leads_bulk(
 
     # ── Step 3: pre-seed cache (bounded inbox set + window, SQL-aggregated) ──
     inbox_ids = [i[0] for i in inboxes]
-    slot_cache: dict = await _preseed_slot_cache(session, inbox_ids, campaign)
+    horizon_end = await queue_horizon_end(session, campaign)
+    slot_cache: dict = await _preseed_slot_cache(
+        session, inbox_ids, campaign, horizon_end=horizon_end
+    )
     slot_cache[("_preseeded",)] = True  # signal: missing keys mean 0
     log.info(
         "reserve_slots_for_new_leads_bulk: pre-seeded cache with %d date entries",
@@ -1174,6 +1224,7 @@ async def reserve_slots_for_new_leads_bulk(
             last_sent_sequence_index=-1,  # brand-new leads: schedule everything
             forced_inbox_id=preferred,
             cache=slot_cache,
+            horizon_end=horizon_end,
             skip_inbox_persistence_lookup=True,
         )
 
@@ -1238,9 +1289,9 @@ async def _preseed_slot_cache(
 
     mode = await _scheduler_mode(session)
     _today_local = _campaign_now(campaign).date()
-    window_start_utc = datetime.combine(time_provider.today(), time(0, 0))
-    end_date = horizon_end or _preseed_window_end(mode, campaign, time_provider.today())
-    window_end_utc = datetime.combine(end_date + timedelta(days=1), time(0, 0))
+    end_date = horizon_end or _preseed_window_end(mode, campaign, _today_local)
+    window_start_utc = _utc_bounds_for_campaign_day(_today_local, campaign)[0]
+    window_end_utc = _utc_bounds_for_campaign_day(end_date, campaign)[1]
 
     _preseed_tz = _get_tz(getattr(campaign, "timezone", None))
     bucket = _minute_bucket_expr(session, QueueSlot.scheduled_date).label("bucket")
@@ -1293,7 +1344,7 @@ async def _preseed_slot_cache(
             select(EmailLog.inbox_id, func.count(EmailLog.id).label("sent_count"))
             .where(
                 EmailLog.inbox_id.in_(chunk),
-                EmailLog.sent_at >= datetime.combine(_today_local, time(0, 0)),
+                EmailLog.sent_at >= window_start_utc,
             )
             .group_by(EmailLog.inbox_id)
         )
@@ -1393,7 +1444,7 @@ async def _recalculate_queue_for_campaign_leads(
         for row in email_log_query.all():
             last_sent_by_lead[row.lead_id] = row.max_seq if row.max_seq is not None else -1
             if row.last_sent_at:
-                last_sent_date_by_lead[row.lead_id] = row.last_sent_at.date()
+                last_sent_date_by_lead[row.lead_id] = _utc_to_campaign_date(row.last_sent_at, campaign)
 
     # Query 2: Get preferred inbox from EmailLog (most recent sent email per lead)
     preferred_inbox_from_log = {}  # lead_id -> inbox_id
@@ -1492,8 +1543,11 @@ async def _recalculate_queue_for_campaign_leads(
     # PHASE 2: PRE-SEED CACHES (count + time, shared across chunks when given)
     # ========================================================================
     if slot_cache is None:
+        # Callers may pass a UTC-based horizon a day past the campaign's own.
+        window_end = _preseed_window_end(mode, campaign)
         slot_cache = await _preseed_slot_cache(
-            session, inbox_ids, campaign, horizon_end=_preseed_window_end(mode, campaign)
+            session, inbox_ids, campaign,
+            horizon_end=max(window_end, horizon_end or window_end),
         )
         log.info(
             "%s: pre-seeded cache with %d date entries",
@@ -1516,7 +1570,7 @@ async def _recalculate_queue_for_campaign_leads(
     asap_sequences_by_lead: dict[int, list[Sequence]] = {}
     if is_asap:
         asap_sequences_by_lead = await _get_asap_ready_sequences_for_leads(
-            session, campaign_id, ordered_leads, sequences
+            session, campaign_id, ordered_leads, sequences, last_sent_by_lead
         )
 
     for cl in ordered_leads:
@@ -1762,7 +1816,7 @@ async def recalculate_queue_round_robin(
             for row in email_log_rows.all():
                 lead_last_sent[row.lead_id] = row.max_seq if row.max_seq is not None else -1
                 if row.last_sent_at:
-                    lead_last_date[row.lead_id] = row.last_sent_at.date()
+                    lead_last_date[row.lead_id] = _utc_to_campaign_date(row.last_sent_at, campaign_data[cid][0])
         for cl in cls_for_campaign:
             last_sent_by_cl[cl.id] = lead_last_sent.get(cl.lead_id, -1)
             if cl.lead_id in lead_last_date:
@@ -1865,12 +1919,14 @@ async def recalculate_queue_round_robin(
     # Without this, timezone-aware campaigns compare local minutes against UTC minutes,
     # causing false "no conflict" results and potential inbox double-booking.
     inbox_to_tz: dict = {}
+    inbox_to_campaign: dict = {}
     for cid in active_campaign_ids:
         campaign_c, inboxes_c, _ = campaign_data[cid]
         _tz = _get_tz(getattr(campaign_c, "timezone", None))
         for inbox_id_c, _, _ in inboxes_c:
             if inbox_id_c not in inbox_to_tz:
                 inbox_to_tz[inbox_id_c] = _tz
+                inbox_to_campaign[inbox_id_c] = cid
 
     horizon_end_rr = horizon_end
     _window_end_rr = horizon_end_rr or (time_provider.today() + timedelta(days=LEGACY_QUEUE_HORIZON_DAYS))
@@ -1880,8 +1936,9 @@ async def recalculate_queue_round_robin(
             select(QueueSlot.inbox_id, QueueSlot.scheduled_date)
             .where(
                 QueueSlot.inbox_id.in_(_chunk),
-                QueueSlot.scheduled_date >= datetime.combine(time_provider.today(), time(0, 0)),
-                QueueSlot.scheduled_date < datetime.combine(_window_end_rr + timedelta(days=1), time(0, 0)),
+                # A day wider on each side: rows are bucketed by campaign-local day.
+                QueueSlot.scheduled_date >= datetime.combine(time_provider.today() - timedelta(days=1), time(0, 0)),
+                QueueSlot.scheduled_date < datetime.combine(_window_end_rr + timedelta(days=2), time(0, 0)),
             )
         )
         for row in preseed_result.all():
@@ -1906,18 +1963,24 @@ async def recalculate_queue_round_robin(
                 shared_cache[last_dt_key] = dt_local
 
         # Also account for today's already-sent emails (QueueSlots deleted post-send)
-        _today = time_provider.today()
-        today_sent = await session.execute(
-            select(EmailLog.inbox_id, func.count(EmailLog.id).label("sent_count"))
-            .where(
-                EmailLog.inbox_id.in_(all_inbox_ids),
-                EmailLog.sent_at >= datetime.combine(_today, time(0, 0)),
+        for cid in active_campaign_ids:
+            campaign_c, inboxes_c, _ = campaign_data[cid]
+            _today = _campaign_now(campaign_c).date()
+            # An inbox shared by campaigns is counted once, on its first one's day.
+            own = [i[0] for i in inboxes_c if inbox_to_campaign.get(i[0]) == cid]
+            if not own:
+                continue
+            today_sent = await session.execute(
+                select(EmailLog.inbox_id, func.count(EmailLog.id).label("sent_count"))
+                .where(
+                    EmailLog.inbox_id.in_(own),
+                    EmailLog.sent_at >= _utc_bounds_for_campaign_day(_today, campaign_c)[0],
+                )
+                .group_by(EmailLog.inbox_id)
             )
-            .group_by(EmailLog.inbox_id)
-        )  # inbox count bounded by unique inboxes, not enrollments
-        for row in today_sent.all():
-            count_key = (row.inbox_id, _today)
-            shared_cache[count_key] = shared_cache.get(count_key, 0) + row.sent_count
+            for row in today_sent.all():
+                count_key = (row.inbox_id, _today)
+                shared_cache[count_key] = shared_cache.get(count_key, 0) + row.sent_count
 
     shared_cache[("_preseeded",)] = True  # signal: missing keys → 0 slots
     log.info(
@@ -1937,7 +2000,8 @@ async def recalculate_queue_round_robin(
         campaign_c, _, sequences_c = campaign_data[cid]
         if getattr(campaign_c, 'custom_sequence_mode', 'wait_for_all') == "asap":
             asap_sequences_by_campaign[cid] = await _get_asap_ready_sequences_for_leads(
-                session, cid, leads_by_campaign[cid], sequences_c
+                session, cid, leads_by_campaign[cid], sequences_c,
+                {cl.lead_id: last_sent_by_cl.get(cl.id, -1) for cl in leads_by_campaign[cid]},
             )
 
     total_reserved = 0
@@ -2013,15 +2077,13 @@ async def extend_queue_horizon(db: AsyncSession, horizon_days: Optional[int] = N
     mode = await _scheduler_mode(db)
     if _mode_is_legacy(mode):
         return {"ok": True, "skipped": "legacy", "added": 0}
-    today = time_provider.today()
     if horizon_days is not None:
         horizon = max(1, int(horizon_days))
     else:
         horizon = queue_horizon_days()
-    window_end = today + timedelta(days=horizon)
 
     try:
-        return await _extend_queue_horizon_inner(db, mode, today, window_end)
+        return await _extend_queue_horizon_inner(db, mode, horizon)
     except Exception:
         await db.rollback()
         raise
@@ -2030,8 +2092,7 @@ async def extend_queue_horizon(db: AsyncSession, horizon_days: Optional[int] = N
 async def _extend_queue_horizon_inner(
     db: AsyncSession,
     mode: str,
-    today: date,
-    window_end: date,
+    horizon: int,
 ) -> dict:
     camp_result = await db.execute(select(Campaign).order_by(Campaign.priority, Campaign.id))
     campaigns = [c for c in camp_result.scalars().all() if not getattr(c, "paused", False)]
@@ -2047,6 +2108,11 @@ async def _extend_queue_horizon_inner(
         _campaign, inboxes, sequences = data
         if not inboxes or not sequences:
             continue
+
+        today = _campaign_now(campaign).date()
+        window_end = today + timedelta(days=horizon)
+        match_provider = getattr(campaign, "match_lead_provider", False)
+        is_asap = getattr(campaign, "custom_sequence_mode", "wait_for_all") == "asap"
 
         # shared per-campaign slot cache from current committed + in-txn state
         slot_cache = await _preseed_slot_cache(
@@ -2090,7 +2156,7 @@ async def _extend_queue_horizon_inner(
                 for r in rows.all():
                     sent_max_by_lead[r.lead_id] = r.max_seq if r.max_seq is not None else -1
                     if r.last_sent_at:
-                        last_sent_date_by_lead[r.lead_id] = r.last_sent_at.date()
+                        last_sent_date_by_lead[r.lead_id] = _utc_to_campaign_date(r.last_sent_at, campaign)
             for _c in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
                 rows = await db.execute(
                     select(EmailLog.lead_id, EmailLog.inbox_id)
@@ -2104,6 +2170,19 @@ async def _extend_queue_horizon_inner(
                 )
                 for r in rows.all():
                     pref_log_by_lead[r.lead_id] = r.inbox_id
+
+            lead_providers: dict = {}
+            if match_provider:
+                for _c in _chunked(lead_ids, IN_CLAUSE_CHUNK_SIZE):
+                    rows = await db.execute(
+                        select(Lead.id, Lead.provider).where(Lead.id.in_(_c))
+                    )
+                    lead_providers.update({r.id: r.provider for r in rows.all()})
+            ready_by_cl: dict = {}
+            if is_asap:
+                ready_by_cl = await _get_asap_ready_sequences_for_leads(
+                    db, campaign.id, chunk, sequences, sent_max_by_lead
+                )
 
             mat_by_cl: dict = {}
             for _c in _chunked(cl_ids, IN_CLAUSE_CHUNK_SIZE):
@@ -2131,17 +2210,19 @@ async def _extend_queue_horizon_inner(
                 mat = mat_by_cl.get(cl.id)
                 mat_max = mat["seq"] if mat else -1
                 current_max_seq = max(sent_max, mat_max)
-                if current_max_seq >= len(sequences) - 1:
+                lead_sequences = ready_by_cl.get(cl.id, sequences)
+                if current_max_seq >= len(lead_sequences) - 1:
                     continue
 
                 # "below horizon": remaining work starts inside the window only
+                sched = None
                 if mat is not None and mat["scheduled"] is not None:
-                    sched = mat["scheduled"].date() if isinstance(mat["scheduled"], datetime) else mat["scheduled"]
+                    sched = _utc_to_campaign_date(mat["scheduled"], campaign)
                     if sched > window_end:
                         continue
 
-                if mat_max >= 0 and mat_max >= sent_max and mat is not None and mat["scheduled"] is not None:
-                    prev_date = mat["scheduled"].date() if isinstance(mat["scheduled"], datetime) else mat["scheduled"]
+                if mat_max >= 0 and mat_max >= sent_max and sched is not None:
+                    prev_date = sched
                 elif last_sent_date_by_lead.get(cl.lead_id) is not None:
                     prev_date = last_sent_date_by_lead[cl.lead_id]
                 else:
@@ -2153,11 +2234,13 @@ async def _extend_queue_horizon_inner(
                     preferred = mat["inbox_id"]
 
                 effective_inboxes = _filter_inboxes_for_lead_provider(
-                    inboxes, None, getattr(campaign, "match_lead_provider", False)
-                ) or inboxes
+                    inboxes, lead_providers.get(cl.lead_id), match_provider
+                )
+                if preferred is not None and preferred not in {i[0] for i in effective_inboxes}:
+                    preferred = None
 
                 await reserve_slots_for_lead(
-                    db, cl.id, campaign, effective_inboxes, sequences,
+                    db, cl.id, campaign, effective_inboxes, lead_sequences,
                     lead_id=cl.lead_id,
                     start_date=prev_date,
                     last_sent_sequence_index=current_max_seq,
@@ -2173,6 +2256,7 @@ async def _extend_queue_horizon_inner(
 
     await db.flush()
     await db.commit()
+    window_end = time_provider.today() + timedelta(days=horizon)
     log.info(
         "extend_queue_horizon: scanned=%d enrollments topped-up=%d window_end=%s mode=%s",
         scanned, total_added, window_end, mode,

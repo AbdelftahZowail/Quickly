@@ -1236,7 +1236,7 @@ class TestRecalculateQueueAfterSequenceChangeForLeads:
             lead = await make_lead(session, email=f"subset{i}@test.com")
             cl = await make_campaign_lead(session, campaign.id, lead.id)
             leads.append((lead, cl))
-            await reserve_slots_for_new_leads_bulk(session, [cl.id], campaign.id, start_date=date(2027, 3, 2))
+            await reserve_slots_for_new_leads_bulk(session, [cl.id], campaign.id, start_date=date(2026, 3, 2))
 
         # Lead 0 already sent seq 0.
         await make_email_log(
@@ -1245,7 +1245,7 @@ class TestRecalculateQueueAfterSequenceChangeForLeads:
             campaign.id,
             sequence_index=0,
             inbox_id=inbox.id,
-            sent_at=datetime(2027, 3, 2, 10, 0),
+            sent_at=datetime(2026, 3, 2, 10, 0),
         )
 
         # Add one more sequence, then recalc only lead 0 and lead 2.
@@ -1290,8 +1290,8 @@ class TestRecalculateQueueAfterSequenceChangeForLeads:
         lead_b = await make_lead(session, email="mix-lead-b@test.com")
         cl_b = await make_campaign_lead(session, campaign_b.id, lead_b.id)
 
-        await reserve_slots_for_new_leads_bulk(session, [cl_a.id], campaign_a.id, start_date=date(2027, 3, 2))
-        await reserve_slots_for_new_leads_bulk(session, [cl_b.id], campaign_b.id, start_date=date(2027, 3, 2))
+        await reserve_slots_for_new_leads_bulk(session, [cl_a.id], campaign_a.id, start_date=date(2026, 3, 2))
+        await reserve_slots_for_new_leads_bulk(session, [cl_b.id], campaign_b.id, start_date=date(2026, 3, 2))
 
         await make_sequence(session, campaign_a.id, position=2, wait_days_after_previous=1)
         await make_sequence(session, campaign_b.id, position=2, wait_days_after_previous=1)
@@ -2667,3 +2667,443 @@ async def test_batch_preferred_inboxes_no_per_lead_queries(session):
     await session.flush()
     result = await _batch_preferred_inboxes(session, cls, [inbox.id])
     assert result == {}
+
+
+async def _new_leads(session, campaign, prefix, count):
+    ids = []
+    for index in range(count):
+        lead = await make_lead(session, email=f"{prefix}-{index}@example.com")
+        ids.append((await make_campaign_lead(session, campaign.id, lead.id)).id)
+    return ids
+
+
+async def _horizon_campaign(session, monkeypatch):
+    monkeypatch.setenv("QUICKLY_QUEUE_HORIZON_DAYS", "3")
+    inbox = await make_inbox(session, max_emails_per_day=2, wait_minutes_between=10)
+    inbox.max_jitter_seconds = 0
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0, wait_days_after_previous=0)
+    return inbox, campaign
+
+
+@pytest.mark.asyncio
+async def test_lead_batches_past_the_horizon_never_overbook(session, monkeypatch):
+    from collections import Counter
+
+    from app.queue_logic import extend_queue_horizon, queue_horizon_end
+
+    _inbox, campaign = await _horizon_campaign(session, monkeypatch)
+
+    async def per_day():
+        dates = (await session.execute(select(QueueSlot.scheduled_date))).scalars().all()
+        return Counter(d.date() for d in dates)
+
+    for batch in range(3):
+        ids = await _new_leads(session, campaign, f"batch{batch}", 12)
+        await reserve_slots_for_new_leads_bulk(session, ids, campaign.id)
+        await session.commit()
+        days = await per_day()
+        assert max(days.values()) <= 2, days
+        assert max(days) <= await queue_horizon_end(session, campaign)
+
+    await extend_queue_horizon(session, horizon_days=30)
+    days = await per_day()
+    assert sum(days.values()) == 36
+    assert max(days.values()) <= 2, days
+
+
+@pytest.mark.asyncio
+async def test_startup_rebuilds_an_existing_queue_once(session, monkeypatch):
+    from app.models import BackgroundJob
+    from app.queue_ops import rebuild_v2_queue_once
+
+    inbox, campaign = await _horizon_campaign(session, monkeypatch)
+    cl_id = (await _new_leads(session, campaign, "past", 1))[0]
+    await make_queue_slot(session, cl_id, inbox.id, 0, datetime(2026, 4, 1, 9, 0))
+
+    assert await rebuild_v2_queue_once(session) is True
+    assert await rebuild_v2_queue_once(session) is False
+    kinds = (await session.execute(select(BackgroundJob.kind))).scalars().all()
+    assert kinds == ["recalculate_global"]
+
+
+@pytest.mark.asyncio
+async def test_startup_skips_the_rebuild_on_an_empty_queue(session):
+    from app.models import BackgroundJob
+    from app.queue_ops import rebuild_v2_queue_once
+
+    assert await rebuild_v2_queue_once(session) is False
+    assert (await session.execute(select(BackgroundJob.id))).first() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps", [1, 2])
+@pytest.mark.parametrize("engine_name", ["v2", "classic"])
+async def test_evening_recalc_keeps_an_inbox_that_hit_todays_limit(
+    session, monkeypatch, steps, engine_name
+):
+    """Issue #29."""
+    from collections import Counter
+
+    from app import queue_logic, queue_logic_classic
+    import app.time as app_time
+
+    evening = datetime(2026, 3, 3, 22, 0)
+    monkeypatch.setattr(app_time, "now", lambda: evening)
+    monkeypatch.setattr(app_time, "utcnow", lambda: evening)
+
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4])
+    inboxes = []
+    for index, limit in enumerate((5, 3, 10)):
+        inbox = await make_inbox(
+            session, email=f"i{index}@example.com",
+            max_emails_per_day=limit, wait_minutes_between=20,
+        )
+        inbox.max_jitter_seconds = 0
+        await make_campaign_inbox(session, campaign.id, inbox.id)
+        inboxes.append(inbox)
+    for position in range(steps):
+        await make_sequence(
+            session, campaign.id, position=position, wait_days_after_previous=position * 3
+        )
+    for index in range(5):
+        lead = await make_lead(session, email=f"sent{index}@example.com")
+        await make_email_log(
+            session, lead_id=lead.id, campaign_id=campaign.id, inbox_id=inboxes[0].id,
+            sequence_index=0, sent_at=datetime(2026, 3, 3, 10, 0),
+        )
+    ids = await _new_leads(session, campaign, "new", 36)
+
+    engine = queue_logic if engine_name == "v2" else queue_logic_classic
+    await engine.reserve_slots_for_new_leads_bulk(session, ids, campaign.id)
+
+    rows = (
+        await session.execute(select(QueueSlot).where(QueueSlot.sequence_index == 0))
+    ).scalars().all()
+    counts = Counter(slot.inbox_id for slot in rows)
+    assert [counts[inbox.id] for inbox in inboxes] == [10, 6, 20]
+    assert min(slot.scheduled_date for slot in rows).date() == date(2026, 3, 4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tz_name", ["America/Los_Angeles", "Pacific/Auckland"])
+async def test_last_horizon_day_is_not_overbooked_away_from_utc(session, monkeypatch, tz_name):
+    """The capacity read must cover the campaign's local last day, not UTC's."""
+    from app import queue_logic
+
+    _inbox, campaign = await _horizon_campaign(session, monkeypatch)
+    campaign.timezone = tz_name
+    campaign.sending_hours_start = "17:00"
+    campaign.sending_hours_end = "23:00"
+    await session.flush()
+
+    for batch in range(3):
+        ids = await _new_leads(session, campaign, f"tz{batch}", 12)
+        await reserve_slots_for_new_leads_bulk(session, ids, campaign.id)
+        await session.commit()
+        await queue_logic.extend_queue_horizon(session)
+
+    dates = (await session.execute(select(QueueSlot.scheduled_date))).scalars().all()
+    days = {}
+    for scheduled in dates:
+        day = queue_logic._utc_to_campaign_date(scheduled, campaign)
+        days[day] = days.get(day, 0) + 1
+    assert max(days.values()) == 2, days
+
+
+@pytest.mark.asyncio
+async def test_extend_keeps_provider_matching(session):
+    from app.queue_logic import extend_queue_horizon
+
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    campaign.match_lead_provider = True
+    by_provider = {}
+    for provider in ("gmail", "office365"):
+        inbox = await make_inbox(session, email=f"{provider}@example.com")
+        inbox.provider = provider
+        await make_campaign_inbox(session, campaign.id, inbox.id)
+        by_provider[provider] = inbox.id
+    await make_sequence(session, campaign.id, position=0)
+    for index in range(6):
+        lead = await make_lead(session, email=f"match{index}@example.com")
+        lead.provider = "Office 365"
+        await make_campaign_lead(session, campaign.id, lead.id)
+    await session.commit()
+
+    await extend_queue_horizon(session)
+
+    used = (await session.execute(select(QueueSlot.inbox_id))).scalars().all()
+    assert used == [by_provider["office365"]] * 6
+
+
+async def _asap_campaign(session):
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    campaign.custom_sequence_mode = "asap"
+    inbox = await make_inbox(session)
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    steps = [
+        await make_sequence(
+            session, campaign.id, position=position, wait_days_after_previous=position,
+            sequence_type="personalized" if position == 1 else "standard",
+        )
+        for position in range(3)
+    ]
+    lead = await make_lead(session)
+    cl = await make_campaign_lead(session, campaign.id, lead.id)
+    await session.commit()
+    return campaign, inbox, steps, cl
+
+
+async def _queued_steps(session):
+    rows = await session.execute(select(QueueSlot.sequence_index).order_by(QueueSlot.sequence_index))
+    return list(rows.scalars().all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_name", ["v2", "classic"])
+async def test_asap_holds_steps_behind_an_unwritten_email(session, engine_name):
+    """Skipping the unwritten step renumbered later ones, which sent it blank."""
+    from app import queue_logic, queue_logic_classic
+    from app.models import CustomEmailOverride
+
+    engine = queue_logic if engine_name == "v2" else queue_logic_classic
+    campaign, _inbox, steps, cl = await _asap_campaign(session)
+
+    await engine.reserve_slots_for_new_leads_bulk(session, [cl.id], campaign.id)
+    await session.commit()
+    assert await _queued_steps(session) == [0]
+    if engine_name == "v2":
+        await queue_logic.extend_queue_horizon(session)
+        assert await _queued_steps(session) == [0]
+
+    session.add(CustomEmailOverride(
+        campaign_lead_id=cl.id, sequence_id=steps[1].id, subject="Hi", body="Written",
+    ))
+    await session.flush()
+    await engine.recalculate_queue_after_sequence_change_for_leads(session, [cl.id])
+    assert await _queued_steps(session) == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_asap_continues_past_a_sent_step_whose_email_was_removed(session):
+    from app.queue_logic import extend_queue_horizon
+
+    campaign, inbox, _steps, cl = await _asap_campaign(session)
+    for index in range(2):
+        await make_email_log(
+            session, lead_id=cl.lead_id, campaign_id=campaign.id, inbox_id=inbox.id,
+            sequence_index=index, sent_at=datetime(2026, 3, 1 + index, 10, 0),
+        )
+    await session.commit()
+
+    await extend_queue_horizon(session)
+    assert await _queued_steps(session) == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_name", ["v2", "classic"])
+async def test_long_queue_stays_spread_across_inboxes(session, monkeypatch, engine_name):
+    """Past 30 full days new leads used to skip the inbox that hit today's limit."""
+    from collections import Counter
+
+    from app import queue_logic, queue_logic_classic
+    import app.time as app_time
+
+    evening = datetime(2026, 3, 3, 22, 0)
+    monkeypatch.setattr(app_time, "now", lambda: evening)
+    monkeypatch.setattr(app_time, "utcnow", lambda: evening)
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    inboxes = []
+    for index in range(2):
+        inbox = await make_inbox(
+            session, email=f"long{index}@example.com",
+            max_emails_per_day=1, wait_minutes_between=20,
+        )
+        await make_campaign_inbox(session, campaign.id, inbox.id)
+        inboxes.append(inbox)
+    await make_sequence(session, campaign.id, position=0)
+    sent = await make_lead(session, email="sent@example.com")
+    await make_email_log(
+        session, lead_id=sent.id, campaign_id=campaign.id, inbox_id=inboxes[0].id,
+        sequence_index=0, sent_at=datetime(2026, 3, 3, 10, 0),
+    )
+    ids = await _new_leads(session, campaign, "long", 80)
+
+    engine = queue_logic if engine_name == "v2" else queue_logic_classic
+    await engine.reserve_slots_for_new_leads_bulk(session, ids, campaign.id)
+
+    counts = Counter((await session.execute(select(QueueSlot.inbox_id))).scalars().all())
+    assert counts[inboxes[0].id] == counts[inboxes[1].id] == 40
+
+
+@pytest.fixture
+def recalc_requests(monkeypatch):
+    """Count global recalculations the endpoints ask for."""
+    import app.routers.schedule as schedule_router
+
+    calls = []
+
+    async def fake(_background_tasks):
+        calls.append(1)
+
+    monkeypatch.setattr(schedule_router, "enqueue_global_recalculate", fake)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_asap_writing_the_last_email_requests_a_recalculation(session, recalc_requests):
+    from fastapi import BackgroundTasks
+
+    from app.routers.campaigns import write_custom_email
+    from app.schemas import CustomEmailWrite
+
+    campaign, _inbox, steps, cl = await _asap_campaign(session)
+    await write_custom_email(
+        campaign.id, cl.lead_id, steps[1].id,
+        CustomEmailWrite(subject="Hi", body="Written", is_html=False),
+        background_tasks=BackgroundTasks(), db=session,
+    )
+    assert recalc_requests == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index,new_type", [(2, "personalized"), (1, "standard")])
+async def test_changing_a_step_type_requests_a_recalculation(
+    session, recalc_requests, index, new_type
+):
+    from fastapi import BackgroundTasks
+
+    from app.routers.campaigns import update_sequence
+    from app.schemas import SequenceUpdate
+
+    campaign, _inbox, steps, _cl = await _asap_campaign(session)
+    await update_sequence(
+        campaign.id, steps[index].id, SequenceUpdate(sequence_type=new_type),
+        background_tasks=BackgroundTasks(), db=session,
+    )
+    assert recalc_requests
+
+
+def _freeze(monkeypatch, utc_now):
+    """Freeze both clocks: campaigns with a timezone read datetime.now(tz)."""
+    from datetime import timezone
+
+    from app import queue_logic, queue_logic_classic
+    import app.time as app_time
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            aware = utc_now.replace(tzinfo=timezone.utc)
+            return aware.astimezone(tz) if tz else utc_now
+
+    monkeypatch.setattr(app_time, "now", lambda: utc_now)
+    monkeypatch.setattr(app_time, "utcnow", lambda: utc_now)
+    monkeypatch.setattr(queue_logic, "datetime", Frozen)
+    monkeypatch.setattr(queue_logic_classic, "datetime", Frozen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["priority", "round_robin", "leads"])
+async def test_recalculation_never_overbooks_the_last_local_day(session, monkeypatch, strategy):
+    """At 02:00 UTC the UTC horizon is a day past a Los Angeles campaign's own."""
+    from collections import Counter
+
+    from app import queue_logic
+    from app.queue_ops import recalc_leads
+
+    _freeze(monkeypatch, datetime(2026, 3, 4, 2, 0))
+    monkeypatch.setenv("QUICKLY_QUEUE_HORIZON_DAYS", "3")
+    inbox = await make_inbox(session, max_emails_per_day=2, wait_minutes_between=10)
+    ids = []
+    for index in range(3):
+        campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+        campaign.timezone = "America/Los_Angeles"
+        await make_campaign_inbox(session, campaign.id, inbox.id)
+        await make_sequence(session, campaign.id, position=0)
+        ids += await _new_leads(session, campaign, f"la{index}", 12)
+    await session.commit()
+
+    if strategy == "leads":
+        await recalc_leads(session, ids)
+    elif strategy == "priority":
+        await queue_logic.recalculate_queue_after_sequence_change_for_leads(
+            session, ids, horizon_end=date(2026, 3, 7)
+        )
+    else:
+        await queue_logic.recalculate_queue_round_robin(
+            session, ids, horizon_end=date(2026, 3, 7)
+        )
+
+    dates = (await session.execute(select(QueueSlot.scheduled_date))).scalars().all()
+    days = Counter(queue_logic._utc_to_campaign_date(d, campaign) for d in dates)
+    assert max(days.values()) == 2, days
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["bulk", "round_robin"])
+async def test_todays_sends_are_counted_on_the_campaigns_day(session, monkeypatch, path):
+    from app import queue_logic
+
+    # 11:00 on March 4 in Auckland; the two sends were at 10:00 that morning.
+    _freeze(monkeypatch, datetime(2026, 3, 3, 22, 0))
+    inbox = await make_inbox(session, max_emails_per_day=2, wait_minutes_between=10)
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    campaign.timezone = "Pacific/Auckland"
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0)
+    for index in range(2):
+        lead = await make_lead(session, email=f"nz{index}@example.com")
+        await make_email_log(
+            session, lead_id=lead.id, campaign_id=campaign.id, inbox_id=inbox.id,
+            sequence_index=0, sent_at=datetime(2026, 3, 3, 21, index * 10),
+        )
+    ids = await _new_leads(session, campaign, "nznew", 2)
+
+    if path == "bulk":
+        await reserve_slots_for_new_leads_bulk(session, ids, campaign.id)
+    else:
+        await queue_logic.recalculate_queue_round_robin(session, ids, horizon_end=date(2026, 4, 1))
+
+    dates = (await session.execute(select(QueueSlot.scheduled_date))).scalars().all()
+    assert {queue_logic._utc_to_campaign_date(d, campaign) for d in dates} == {date(2026, 3, 5)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["extend", "leads", "round_robin", "classic", "classic_rr"])
+@pytest.mark.parametrize("tz_name,sent_at,expected", [
+    ("Pacific/Auckland", datetime(2026, 3, 3, 21, 0), date(2026, 3, 6)),
+    ("America/Los_Angeles", datetime(2026, 3, 4, 1, 0), date(2026, 3, 5)),
+])
+async def test_follow_up_wait_counts_from_the_local_send_day(
+    session, monkeypatch, path, tz_name, sent_at, expected
+):
+    from app import queue_logic, queue_logic_classic
+
+    _freeze(monkeypatch, datetime(2026, 3, 4, 2, 0))
+    inbox = await make_inbox(session)
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    campaign.timezone = tz_name
+    await make_campaign_inbox(session, campaign.id, inbox.id)
+    await make_sequence(session, campaign.id, position=0)
+    await make_sequence(session, campaign.id, position=1, wait_days_after_previous=2)
+    cl_id = (await _new_leads(session, campaign, "wait", 1))[0]
+    cl = await session.get(CampaignLead, cl_id)
+    await make_email_log(
+        session, lead_id=cl.lead_id, campaign_id=campaign.id, inbox_id=inbox.id,
+        sequence_index=0, sent_at=sent_at,
+    )
+    await session.commit()
+
+    if path == "extend":
+        await queue_logic.extend_queue_horizon(session)
+    else:
+        engine = queue_logic_classic if path.startswith("classic") else queue_logic
+        if path in ("round_robin", "classic_rr"):
+            await engine.recalculate_queue_round_robin(session, [cl_id])
+        else:
+            await engine.recalculate_queue_after_sequence_change_for_leads(session, [cl_id])
+
+    scheduled = (await session.execute(select(QueueSlot.scheduled_date))).scalar_one()
+    assert queue_logic._utc_to_campaign_date(scheduled, campaign) == expected

@@ -146,6 +146,14 @@ def _to_utc_naive(naive_dt: datetime, campaign) -> datetime:
     return naive_dt
 
 
+def _utc_to_campaign_date(dt: datetime, campaign) -> date:
+    """Campaign-local date of a stored naive-UTC datetime."""
+    tz = _get_tz(getattr(campaign, "timezone", None))
+    if tz is None:
+        return dt.date()
+    return dt.replace(tzinfo=ZoneInfo("UTC")).astimezone(tz).date()
+
+
 def _utc_bounds_for_campaign_day(day: date, campaign) -> tuple:
     """Return naive-UTC (day_start, day_end) that bracket the given campaign-tz date.
 
@@ -406,6 +414,38 @@ async def _check_next_step_fits(
     return False
 
 
+async def _inbox_can_start_on(
+    session: AsyncSession,
+    candidate: Tuple[int, any, int],
+    day: date,
+    sequences: List[Sequence],
+    last_sent_sequence_index: int,
+    campaign: Campaign,
+    now: datetime,
+    cache: Optional[dict] = None,
+) -> bool:
+    """Capacity on *day*, and for today also a send time still ahead of *now*.
+
+    Without the time check a finished day looks free on every inbox that is
+    below its limit, so new leads all lock to those and skip the full one.
+    """
+    if not await _check_next_step_fits(
+        session, day, sequences, [candidate], last_sent_sequence_index, cache
+    ):
+        return False
+    if day != now.date():
+        return True
+    return (
+        await _next_available_send_time_today(
+            session, candidate[0], day,
+            campaign.sending_hours_start or "09:00",
+            campaign.sending_hours_end or "17:00",
+            candidate[2], now, cache, campaign=campaign,
+        )
+        is not None
+    )
+
+
 async def _pick_inbox_with_capacity(
     session: AsyncSession,
     inboxes: List[Tuple[int, int]],  # (inbox_id, max_per_day)
@@ -503,10 +543,15 @@ async def reserve_slots_for_lead(
 
     # Start-day choice for new leads: the first unsent step decides (rule 6);
     # later steps pick their own day as they are placed.
-    if last_sent_sequence_index == -1 and len(to_schedule) > 1:
-        lookahead_attempts = 0
-        max_lookahead_attempts = 30  # Try up to 30 days ahead
+    if last_sent_sequence_index == -1:
+        max_lookahead_attempts = 365
         original_start = current_date
+        # Capacity only shrinks while a shared cache is in use, so days already
+        # found full stay full and the next lead can start after them.
+        resume_key = (
+            "first_open", campaign.id, tuple(sorted(i[0] for i in inboxes)), original_start,
+        )
+        current_date, lookahead_attempts = (cache or {}).get(resume_key, (original_start, 0))
 
         while lookahead_attempts < max_lookahead_attempts:
             fit_found = False
@@ -521,9 +566,9 @@ async def reserve_slots_for_lead(
                 start_idx = campaign_lead_id % len(inboxes)
                 rotated = inboxes[start_idx:] + inboxes[:start_idx]
                 for candidate in rotated:
-                    if await _check_next_step_fits(
-                        session, current_date, sequences, [candidate],
-                        last_sent_sequence_index, cache
+                    if await _inbox_can_start_on(
+                        session, candidate, current_date, sequences,
+                        last_sent_sequence_index, campaign, now, cache
                     ):
                         locked_inbox_id = candidate[0]
                         inboxes = [candidate]
@@ -546,6 +591,8 @@ async def reserve_slots_for_lead(
             current_date = next_business_date(current_date, sending_days, 1)
             lookahead_attempts += 1
 
+        if cache is not None:
+            cache[resume_key] = (current_date, lookahead_attempts)
         if lookahead_attempts >= max_lookahead_attempts:
             # log.warning(
             #     "  -> Lookahead optimization: could not find ideal start date after %d attempts; proceeding anyway",
@@ -810,13 +857,14 @@ async def _get_asap_ready_sequences_for_leads(
     campaign_id: int,
     campaign_leads: list[CampaignLead],
     sequences: list[Sequence],
+    last_sent_by_lead: Optional[dict] = None,
 ) -> dict[int, list[Sequence]]:
-    """For ASAP mode, return per-lead filtered sequences.
+    """For ASAP mode, return the leading steps each lead is ready for.
 
-    Non-personalized sequences are always included.
-    Personalized sequences are included ONLY if the lead has an actual
-    CustomEmailOverride for that specific sequence. Fallback content
-    does NOT count — it is a writing aid, not a sending substitute.
+    The list stops at the first unsent personalized step without a
+    CustomEmailOverride; fallback content does NOT count, it is a writing aid.
+    Later steps wait for it: a slot's sequence_index is the list index, so
+    dropping a step from the middle would send the wrong step.
     """
     from app.models import CustomEmailOverride
 
@@ -841,15 +889,14 @@ async def _get_asap_ready_sequences_for_leads(
 
     result: dict[int, list[Sequence]] = {}
     for cl in campaign_leads:
-        allowed = []
-        for seq in sequences:
-            if getattr(seq, "sequence_type", "standard") != "personalized":
-                allowed.append(seq)
-            else:
-                has_override = seq.id in override_map.get(cl.id, set())
-                if has_override:
-                    allowed.append(seq)
-        result[cl.id] = allowed
+        last_sent = (last_sent_by_lead or {}).get(cl.lead_id, -1)
+        written = override_map.get(cl.id, set())
+        ready = len(sequences)
+        for index, seq in enumerate(sequences):
+            if index > last_sent and seq.id in pers_seq_ids and seq.id not in written:
+                ready = index
+                break
+        result[cl.id] = sequences[:ready]
 
     return result
 
@@ -1134,7 +1181,7 @@ async def _recalculate_queue_for_campaign_leads(
         for row in email_log_query.all():
             last_sent_by_lead[row.lead_id] = row.max_seq if row.max_seq is not None else -1
             if row.last_sent_at:
-                last_sent_date_by_lead[row.lead_id] = row.last_sent_at.date()
+                last_sent_date_by_lead[row.lead_id] = _utc_to_campaign_date(row.last_sent_at, campaign)
 
     # Query 2: Get preferred inbox from EmailLog (most recent sent email per lead)
     preferred_inbox_from_log = {}
@@ -1306,7 +1353,7 @@ async def _recalculate_queue_for_campaign_leads(
     asap_sequences_by_lead: dict[int, list[Sequence]] = {}
     if is_asap:
         asap_sequences_by_lead = await _get_asap_ready_sequences_for_leads(
-            session, campaign_id, ordered_leads, sequences
+            session, campaign_id, ordered_leads, sequences, last_sent_by_lead
         )
 
     for cl in ordered_leads:
@@ -1545,7 +1592,7 @@ async def recalculate_queue_round_robin(
             for row in email_log_rows.all():
                 lead_last_sent[row.lead_id] = row.max_seq if row.max_seq is not None else -1
                 if row.last_sent_at:
-                    lead_last_date[row.lead_id] = row.last_sent_at.date()
+                    lead_last_date[row.lead_id] = _utc_to_campaign_date(row.last_sent_at, campaign_data[cid][0])
         for cl in cls_for_campaign:
             last_sent_by_cl[cl.id] = lead_last_sent.get(cl.lead_id, -1)
             if cl.lead_id in lead_last_date:
@@ -1716,7 +1763,8 @@ async def recalculate_queue_round_robin(
         campaign_c, _, sequences_c = campaign_data[cid]
         if getattr(campaign_c, 'custom_sequence_mode', 'wait_for_all') == "asap":
             asap_sequences_by_campaign[cid] = await _get_asap_ready_sequences_for_leads(
-                session, cid, leads_by_campaign[cid], sequences_c
+                session, cid, leads_by_campaign[cid], sequences_c,
+                {cl.lead_id: last_sent_by_cl.get(cl.id, -1) for cl in leads_by_campaign[cid]},
             )
 
     total_reserved = 0

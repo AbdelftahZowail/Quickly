@@ -6,7 +6,7 @@ Queue and send-path changes are isolated and must pass every queue check before 
 
 1. **Correct day.** A slot is only on a campaign sending day in the campaign's timezone. It is never sent early.
 2. **Correct window.** A slot never falls outside the campaign's sending hours.
-3. **Correct order.** Steps go out in sequence order. Each follow-up respects its business-day wait. Issue #24 stays intact: when a step cannot be placed within 365 business days, skip that lead's remaining steps.
+3. **Correct order.** Steps go out in sequence order. Each follow-up respects its business-day wait. Issue #24 stays intact: when a step cannot be placed within 365 business days, skip that lead's remaining steps. In "Send ASAP" campaigns, an unsent personalized step whose email is not written holds back every step after it.
 4. **One inbox per lead.** A lead in a campaign keeps the same inbox across sent and future steps. Only an active inbox assigned to that campaign is eligible; provider matching still applies.
 5. **No capacity abuse.** Never exceed the inbox's effective daily limit (including ramp-up) or its minimum wait between sends.
 6. **No wasted capacity.** If the ideal day has room, don't push the lead later. Only the next unsent step decides the start day; later steps find their own day. When capacity is full, move to the next valid day.

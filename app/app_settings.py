@@ -40,6 +40,8 @@ QUEUE_AUDIT_LATCH_CLEARED_AT_KEY = "queue_audit_latch_cleared_at"
 # ISO timestamps (bounded JSON list) of legacy trial runs that beat the current
 # queue health score.  Reaching the threshold latches the install to legacy.
 QUEUE_AUDIT_LEGACY_WINS_KEY = "queue_audit_legacy_wins"
+# Set once the one-time startup rebuild of a v2.8.0-2.8.2 queue is queued.
+QUEUE_REBUILT_283_KEY = "queue_rebuilt_283"
 GMAIL_PUSH_TOPIC_KEY = "gmail_push_topic"
 GMAIL_PUSH_WEBHOOK_TOKEN_KEY = "gmail_push_webhook_token"
 GMAIL_REPLY_SYNC_INTERVAL_MINUTES_KEY = "gmail_reply_sync_interval_minutes"

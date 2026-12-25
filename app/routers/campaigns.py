@@ -853,10 +853,13 @@ async def update_sequence(
         seq.is_html = data.is_html
     if 'preview_text' in data.model_fields_set:
         seq.preview_text = data.preview_text
+    type_changed = False
     if data.sequence_type is not None:
         old_type = seq.sequence_type
+        type_changed = data.sequence_type != old_type
         seq.sequence_type = data.sequence_type
-        if data.sequence_type != old_type:
+        if type_changed:
+            await db.flush()
             await reconcile_personalized_status(db, campaign_id, background_tasks)
     if data.fallback_subject is not None:
         seq.fallback_subject = data.fallback_subject
@@ -864,6 +867,7 @@ async def update_sequence(
         seq.fallback_body = data.fallback_body
     if data.wait_days_after_previous is not None:
         seq.wait_days_after_previous = data.wait_days_after_previous
+    if type_changed or data.wait_days_after_previous is not None:
         await db.flush()
         cl_res = await db.execute(select(CampaignLead.id).where(CampaignLead.campaign_id == campaign_id))
         cl_ids = [r[0] for r in cl_res.all()]
@@ -1779,38 +1783,19 @@ async def write_custom_email(
 
     lead_transitioned = False
     campaign_mode = getattr(campaign, 'custom_sequence_mode', 'wait_for_all')
-    if total_personalized > 0 and written_count >= total_personalized:
-        if cl.enrollment_status == "needs_custom_email":
-            cl.enrollment_status = "active"
-            lead_transitioned = True
-            await db.flush()
-            await db.commit()
-            from app.routers.schedule import enqueue_global_recalculate
-            await enqueue_global_recalculate(background_tasks)
-            log.info(
-                "write_custom_email: lead %s campaign %s all custom emails written → active; triggering recalc",
-                lead_id, campaign_id,
-            )
-    elif campaign_mode == "asap" and cl.enrollment_status == "needs_custom_email":
-        # In ASAP mode, transition lead to active as soon as the first custom email is written
+    is_asap = campaign_mode == "asap"
+    all_written = total_personalized > 0 and written_count >= total_personalized
+    if cl.enrollment_status == "needs_custom_email" and (all_written or is_asap):
         cl.enrollment_status = "active"
         lead_transitioned = True
-        await db.flush()
+    # ASAP holds this step and every later one until now, so always reschedule.
+    if lead_transitioned or is_asap:
         await db.commit()
         from app.routers.schedule import enqueue_global_recalculate
         await enqueue_global_recalculate(background_tasks)
         log.info(
-            "write_custom_email: lead %s campaign %s ASAP mode — first custom email written → active; triggering recalc",
-            lead_id, campaign_id,
-        )
-    elif campaign_mode == "asap":
-        # Already active — still trigger recalc so the newly-written email gets scheduled
-        await db.commit()
-        from app.routers.schedule import enqueue_global_recalculate
-        await enqueue_global_recalculate(background_tasks)
-        log.info(
-            "write_custom_email: lead %s campaign %s ASAP mode — new custom email written; triggering recalc",
-            lead_id, campaign_id,
+            "write_custom_email: lead %s campaign %s mode=%s all_written=%s; triggering recalc",
+            lead_id, campaign_id, campaign_mode, all_written,
         )
 
     return {

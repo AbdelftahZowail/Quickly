@@ -191,6 +191,14 @@ async def lifespan(app: FastAPI):
         )
         schedule.start()
 
+        from app.queue_ops import rebuild_v2_queue_once
+
+        async with AsyncSessionLocal() as db:
+            try:
+                await rebuild_v2_queue_once(db)
+            except Exception:
+                logging.getLogger("quickly").exception("One-time queue rebuild check failed")
+
         from app.backup_schedule import register_scheduled_backup_from_db
 
         await register_scheduled_backup_from_db(schedule)
