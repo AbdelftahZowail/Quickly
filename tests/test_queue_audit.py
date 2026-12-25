@@ -290,13 +290,109 @@ async def test_duplicate_slot_detected_end_to_end(session, engine):
 
 
 @pytest.mark.asyncio
-async def test_stale_global_rebuild_reports_code(session):
-    campaign, inbox, cl = await _clean_queue(session)
+async def test_quiet_queue_without_a_recent_global_rebuild_is_healthy(session):
+    await _clean_queue(session)
     await put_setting(session, GLOBAL_RECALC_FINISHED_AT_KEY, "2020-01-01T00:00:00Z")
 
     report = await queue_audit.run_audit(session)
 
-    assert "global_rebuild_stale" in report["codes"]
+    assert report["codes"] == []
+
+
+@pytest.mark.asyncio
+async def test_sending_stalled_needs_due_slots_and_no_recent_send(session):
+    campaign, inbox, cl = await _one_step_campaign(session)
+    # Two times, so one is clear of midnight whenever this runs.
+    for index, hours in enumerate((5, 10)):
+        await make_queue_slot(
+            session, cl.id, inbox.id, sequence_index=index,
+            scheduled_date=datetime.utcnow() - timedelta(hours=hours),
+        )
+    await _fresh_rebuild(session)
+
+    assert "sending_stalled" in (await queue_audit.run_audit(session))["codes"]
+
+    inbox.paused = True
+    await session.flush()
+    assert "sending_stalled" not in (await queue_audit.run_audit(session))["codes"]
+
+    inbox.paused = False
+    await make_email_log(
+        session, lead_id=cl.lead_id, campaign_id=campaign.id, inbox_id=inbox.id,
+        sequence_index=0, sent_at=datetime.utcnow() - timedelta(hours=1),
+    )
+    assert "sending_stalled" not in (await queue_audit.run_audit(session))["codes"]
+
+
+@pytest.mark.asyncio
+async def test_a_crash_that_keeps_happening_stays_in_telemetry(session):
+    from app.models import QueueIncident
+    from app.telemetry_rollup import error_counts
+
+    now = datetime.utcnow()
+    for last_seen in (now, now - timedelta(days=9)):
+        session.add(QueueIncident(
+            created_at=now - timedelta(days=10), severity="critical",
+            reason_codes=["queue_audit_error"], mode="v2", resolved=False,
+            details={"error_type": "OperationalError", "last_seen_at": last_seen.isoformat() + "Z"},
+        ))
+    await session.flush()
+
+    assert [(e["type"], e["count"]) for e in await error_counts(session)] == [
+        ("QueueAudit.OperationalError", 1)
+    ]
+
+
+def test_sending_stalled_ignores_slots_that_ran_out_of_window():
+    from datetime import timedelta as td
+
+    late, early = datetime(2026, 3, 3, 16, 30), datetime(2026, 3, 3, 10, 0)
+    assert not queue_audit._window_open_for(late, None, "17:00", td(hours=2))
+    assert queue_audit._window_open_for(early, None, "17:00", td(hours=2))
+    # 23:00 UTC is 15:00 in Los Angeles.
+    assert queue_audit._window_open_for(
+        datetime(2026, 3, 3, 23, 0), "America/Los_Angeles", "17:00", td(hours=2)
+    )
+
+
+@pytest.mark.asyncio
+async def test_unwritten_asap_email_is_not_a_missing_step(session):
+    from tests.conftest import make_sequence
+
+    campaign, inbox, cl = await _one_step_campaign(session)
+    campaign.custom_sequence_mode = "asap"
+    await make_sequence(session, campaign.id, position=1, sequence_type="personalized")
+    await make_email_log(
+        session, lead_id=cl.lead_id, campaign_id=campaign.id, inbox_id=inbox.id,
+        sequence_index=0, sent_at=datetime.utcnow() - timedelta(days=1),
+    )
+    await session.flush()
+
+    assert "missing_next_step" not in (await queue_audit.run_audit(session))["codes"]
+
+    campaign.custom_sequence_mode = "wait_for_all"
+    await session.flush()
+    assert "missing_next_step" in (await queue_audit.run_audit(session))["codes"]
+
+
+@pytest.mark.asyncio
+async def test_crashed_audit_reports_its_error_class(session, monkeypatch):
+    """The failed statement also aborts the transaction on PostgreSQL."""
+    from sqlalchemy import text
+
+    from app.telemetry_rollup import error_counts
+
+    async def broken(db, **_kwargs):
+        await db.execute(text("SELECT private_column FROM missing_table"))
+
+    await session.commit()
+    monkeypatch.setattr(queue_audit, "_run_audit", broken)
+    await queue_audit.handle_audit_job(session, {})
+    await session.commit()
+
+    errors = await error_counts(session)
+    assert [e["count"] for e in errors] == [1]
+    assert errors[0]["type"] in ("QueueAudit.OperationalError", "QueueAudit.ProgrammingError")
 
 
 @pytest.mark.asyncio

@@ -63,7 +63,7 @@ _ERROR_TYPE_RE = re.compile(r"^([A-Z][A-Za-z0-9_.]{0,120}): ")
 
 
 async def error_counts(db: AsyncSession, days: int = 7) -> list[dict]:
-    """Exception-class counts for terminally failed durable jobs.
+    """Exception-class counts for failed durable jobs and queue audits.
 
     Only the class name leaves the machine; messages are dropped because they
     embed SQL and lead data.
@@ -100,6 +100,31 @@ async def error_counts(db: AsyncSession, days: int = 7) -> list[dict]:
         entry["count"] += 1
         if seen is not None and _iso(seen) > entry["last_seen"]:
             entry["last_seen"] = _iso(seen)
+
+    incidents = (
+        await db.execute(
+            select(QueueIncident.created_at, QueueIncident.details)
+            .where(or_(QueueIncident.created_at >= cutoff, QueueIncident.resolved.isnot(True)))
+            .order_by(QueueIncident.created_at.desc())
+            .limit(500)
+        )
+    ).all()
+    for created_at, details in incidents:
+        details = details or {}
+        error_type = details.get("error_type")
+        if not isinstance(error_type, str) or not error_type.isidentifier():
+            continue
+        # A crash that keeps happening updates one incident in place.
+        try:
+            seen = datetime.fromisoformat(str(details.get("last_seen_at")).removesuffix("Z"))
+        except ValueError:
+            seen = created_at
+        if seen < cutoff:
+            continue
+        name = f"QueueAudit.{error_type}"
+        entry = counts.setdefault(name, {"type": name, "count": 0, "last_seen": _iso(seen)})
+        entry["count"] += 1
+        entry["last_seen"] = max(entry["last_seen"], _iso(seen))
 
     return sorted(counts.values(), key=lambda item: -item["count"])[:20]
 

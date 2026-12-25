@@ -41,6 +41,7 @@ from app.models import (
     Campaign,
     CampaignInbox,
     CampaignLead,
+    CustomEmailOverride,
     EmailLog,
     Inbox,
     Lead,
@@ -81,7 +82,7 @@ REASON_CODES = (
     "half_inbox_underuse",
     "slot_beyond_horizon",
     "idle_capacity_with_demand",
-    "global_rebuild_stale",
+    "sending_stalled",
     "global_rebuild_failed",
     "queue_audit_error",
     "mode_switched_to_legacy",
@@ -103,6 +104,8 @@ MAX_CAMPAIGNS = 5000
 MAX_INBOXES = 5000
 MAX_LINKS = 20000
 MAX_SLOT_SCAN = 50000
+STALL_HOURS = 24
+STALL_GRACE_HOURS = 2
 MAX_ELIGIBLE = 5000
 MAX_SAMPLE = 5
 MAX_SNAPSHOT_CAMPAIGNS = 200
@@ -148,10 +151,6 @@ def _horizon_days(mode: str) -> int:
 
 def _half_inbox_days() -> int:
     return _env_int("QUICKLY_QUEUE_AUDIT_HALF_INBOX_DAYS", 3, 1, 30)
-
-
-def _stale_rebuild_hours() -> int:
-    return _env_int("QUICKLY_QUEUE_AUDIT_STALE_REBUILD_HOURS", 48, 1, 24 * 30)
 
 
 def _past_grace_minutes() -> int:
@@ -354,13 +353,18 @@ async def run_audit(
     ``horizon_days`` overrides the mode-derived window.  The legacy trial uses
     it to score its own output with the horizon that engine materializes.
     ``record_state=False`` keeps a trial's audit out of the run counters.
+    With ``record_state`` a crash rolls the session back, so callers must not
+    hold uncommitted work.
     """
     try:
         return await _run_audit(
             session, record_state=record_state, horizon_days=horizon_days
         )
-    except Exception:
+    except Exception as exc:
         log.exception("queue audit failed")
+        if record_state:
+            # PostgreSQL rejects every later statement in a failed transaction.
+            await session.rollback()
         now = time_provider.utcnow()
         report = {
             "ok": False,
@@ -369,6 +373,7 @@ async def run_audit(
             "total": 1,
             "violations": {"queue_audit_error": 1},
             "codes": ["queue_audit_error"],
+            "error_type": type(exc).__name__,
             "truncated": False,
             "generated_at": _iso(now),
         }
@@ -518,7 +523,6 @@ async def _run_audit(
             if current - previous < gap:
                 _add(report, "min_gap_violation")
 
-    # Last successful global rebuild: stale or failed.
     failed_rebuilds = int(
         await session.scalar(
             select(func.count(BackgroundJob.id)).where(
@@ -531,11 +535,8 @@ async def _run_audit(
     )
     if failed_rebuilds:
         _add(report, "global_rebuild_failed")
-    if total_slots:
-        finished_at = _parse_iso(await get_setting(session, GLOBAL_RECALC_FINISHED_AT_KEY))
-        stale_after = now - timedelta(hours=_stale_rebuild_hours())
-        if finished_at is None or finished_at < stale_after:
-            _add(report, "global_rebuild_stale")
+    if total_slots and await _sending_stalled(session, now):
+        _add(report, "sending_stalled")
 
     # Eligible enrollments whose next step has no pending slot while capacity
     # exists somewhere on their campaign.  Skipped on a truncated slot scan.
@@ -554,6 +555,20 @@ async def _run_audit(
         ).all():
             sequence_positions[campaign_id].add(int(position))
             sequence_waits[(campaign_id, int(position))] = int(wait_days or 0)
+
+        # "Send ASAP" campaigns hold an unwritten personalized step back.
+        asap_ids = {c.id for c in campaigns if c.custom_sequence_mode == "asap"}
+        waits_for_email = {
+            (campaign_id, int(position)): sequence_id
+            for sequence_id, campaign_id, position in (
+                await session.execute(
+                    select(Sequence.id, Sequence.campaign_id, Sequence.position)
+                    .where(Sequence.sequence_type == "personalized")
+                    .limit(MAX_LINKS)
+                )
+            ).all()
+            if campaign_id in asap_ids
+        }
 
         active_campaign_ids = [
             c.id
@@ -623,6 +638,16 @@ async def _run_audit(
                     )
                 if not capacity_cache[row.campaign_id]:
                     continue
+                sequence_id = waits_for_email.get((row.campaign_id, next_index))
+                if sequence_id is not None and not await session.scalar(
+                    select(CustomEmailOverride.id)
+                    .where(
+                        CustomEmailOverride.campaign_lead_id == row.id,
+                        CustomEmailOverride.sequence_id == sequence_id,
+                    )
+                    .limit(1)
+                ):
+                    continue
                 missing_by_campaign[row.campaign_id] += 1
                 _add(report, "missing_next_step")
 
@@ -677,6 +702,49 @@ async def _run_audit(
     if record_state:
         await _record_audit_state(session, report)
     return report
+
+
+async def _sending_stalled(session: AsyncSession, now) -> bool:
+    """Due slots on active campaigns and inboxes, yet nothing sent for a day."""
+    since = now - timedelta(hours=STALL_HOURS)
+    grace = timedelta(hours=STALL_GRACE_HOURS)
+    sent = await session.scalar(
+        select(EmailLog.id).where(EmailLog.sent_at >= since).limit(1)
+    )
+    if sent is not None:
+        return False
+    due = (
+        await session.execute(
+            select(
+                QueueSlot.scheduled_date, Campaign.timezone, Campaign.sending_hours_end
+            )
+            .join(CampaignLead, CampaignLead.id == QueueSlot.campaign_lead_id)
+            .join(Campaign, Campaign.id == CampaignLead.campaign_id)
+            .join(Inbox, Inbox.id == QueueSlot.inbox_id)
+            .where(
+                QueueSlot.scheduled_date >= since,
+                QueueSlot.scheduled_date < now - grace,
+                Campaign.paused.isnot(True),
+                Inbox.paused.isnot(True),
+            )
+            .order_by(QueueSlot.scheduled_date)
+            .limit(500)
+        )
+    ).all()
+    # A slot that ran out of window before the grace passed waits for tomorrow.
+    return any(
+        _window_open_for(scheduled, tz_name, end, grace) for scheduled, tz_name, end in due
+    )
+
+
+def _window_open_for(scheduled, tz_name, sending_hours_end, needed: timedelta) -> bool:
+    from app.queue_logic import _get_tz, _parse_time
+
+    tz = _get_tz(tz_name)
+    local = scheduled
+    if tz is not None:
+        local = scheduled.replace(tzinfo=timezone.utc).astimezone(tz).replace(tzinfo=None)
+    return local + needed <= datetime.combine(local.date(), _parse_time(sending_hours_end or "17:00"))
 
 
 async def _efficiency_metrics(
@@ -1101,6 +1169,7 @@ async def _upsert_incident(
     session: AsyncSession, report: dict, mode: str, snapshot: dict
 ) -> QueueIncident:
     codes = set(report["codes"])
+    error = {"error_type": report["error_type"]} if report.get("error_type") else {}
     open_incidents = (
         await session.execute(
             select(QueueIncident)
@@ -1118,6 +1187,7 @@ async def _upsert_incident(
                 **(incident.details or {}),
                 "last_seen_at": report["generated_at"],
                 "counts": report["violations"],
+                **error,
             }
             await session.flush()
             return incident
@@ -1130,7 +1200,11 @@ async def _upsert_incident(
         mode=mode,
         resolved=False,
         app_version=_app_version(),
-        details={"first_seen_at": report["generated_at"], "counts": report["violations"]},
+        details={
+            "first_seen_at": report["generated_at"],
+            "counts": report["violations"],
+            **error,
+        },
     )
     session.add(incident)
     await session.flush()
@@ -1169,16 +1243,17 @@ def _app_version() -> str:
 def _health_score(report: dict) -> tuple:
     """Lower is better: broken rules, then demand left unscheduled, then slots placed.
 
-    ``slot_beyond_horizon`` is excluded: it is the storage bound of whichever
-    engine wrote the queue, and the classic trial writes the full legacy
-    horizon by design.  Counting it would make a trial look better than the
-    queue it replaced and manufacture wins.
+    ``sending_stalled`` is excluded: a rebuild moves overdue slots without
+    fixing why they did not send.  ``slot_beyond_horizon`` is excluded: it
+    is the storage bound of whichever engine wrote the queue, and the classic
+    trial writes the full legacy horizon by design.  Counting it would make a
+    trial look better than the queue it replaced and manufacture wins.
     """
     violations = report.get("violations") or {}
     rule_violations = sum(
         int(count)
         for code, count in violations.items()
-        if code != "slot_beyond_horizon"
+        if code not in ("slot_beyond_horizon", "sending_stalled")
     )
     efficiency = report.get("efficiency") or {}
     return (
@@ -1451,7 +1526,7 @@ async def handle_audit_job(session: AsyncSession, payload: dict[str, Any]) -> No
             await _prune_incidents(session)
 
         await session.flush()
-    except Exception:
+    except Exception as exc:
         # The worker commits after this returns; swallow so an audit bug cannot
         # become a failing job that retries forever.
         log.exception("queue audit job failed")
@@ -1465,7 +1540,7 @@ async def handle_audit_job(session: AsyncSession, payload: dict[str, Any]) -> No
                     mode=await get_mode(session),
                     resolved=False,
                     app_version=_app_version(),
-                    details={"error_type": "audit_job_error", "at": _iso(now)},
+                    details={"error_type": type(exc).__name__, "last_seen_at": _iso(now)},
                 )
             )
             await session.flush()

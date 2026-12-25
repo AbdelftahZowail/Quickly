@@ -31,7 +31,6 @@ Open items are listed under [Open work](#open-work).
 | `QUICKLY_QUEUE_AUDIT_INTERVAL_SECONDS` | 43200 (twice a day, clamped 60–604800) | `app/queue_audit.py:_interval_seconds` |
 | `QUICKLY_QUEUE_AUDIT_HORIZON_DAYS` | 0 (derive from scheduler mode) | `app/queue_audit.py:_horizon_days` |
 | `QUICKLY_QUEUE_AUDIT_HALF_INBOX_DAYS` | 3 | `app/queue_audit.py:_half_inbox_days` |
-| `QUICKLY_QUEUE_AUDIT_STALE_REBUILD_HOURS` | 48 | `app/queue_audit.py:_stale_rebuild_hours` |
 | `QUICKLY_QUEUE_AUDIT_PAST_GRACE_MINUTES` | 30 | `app/queue_audit.py:_past_grace_minutes` |
 | `QUICKLY_QUEUE_AUDIT_EMERGENCY_COOLDOWN_MINUTES` | 30 | `app/queue_audit.py:_repair_cooldown_minutes` |
 | `QUICKLY_QUEUE_AUDIT_REPAIR_GRACE_MINUTES` | 15 | `app/queue_audit.py:_repair_grace_minutes` |
@@ -87,7 +86,7 @@ v2 materializes slots only inside `[today, today + QUICKLY_QUEUE_HORIZON_DAYS]`.
 | `half_inbox_underuse` | Assigned inbox has zero load for `QUICKLY_QUEUE_AUDIT_HALF_INBOX_DAYS` while its campaign has waiting demand and another inbox is saturated | 6 |
 | `slot_beyond_horizon` | Slot date beyond the engine horizon | — |
 | `idle_capacity_with_demand` | Next-window capacity utilization below `QUICKLY_QUEUE_AUDIT_EFFICIENCY_MIN_UTILIZATION` while enrollments wait, and only when eligible volume is at least `QUICKLY_QUEUE_AUDIT_EFFICIENCY_MIN_ENROLLMENTS` | 6 (efficiency) |
-| `global_rebuild_stale` | No successful global rebuild finish within `QUICKLY_QUEUE_AUDIT_STALE_REBUILD_HOURS` | — |
+| `sending_stalled` | Due slots on active campaigns and inboxes, and nothing sent for 24 h | — |
 | `global_rebuild_failed` | A `recalculate_global` job failed within 24 h | — |
 | `queue_audit_error` | The audit raised; recorded with `severity=critical` | — |
 | `mode_switched_to_legacy` | Info event from `record_mode_switch`, not a violation | — |
@@ -196,7 +195,7 @@ Failed background jobs travel in the same payload as `errors` (`app/telemetry_ro
 "errors": [{"type": "InterfaceError", "count": 1, "last_seen": "2026-11-29T22:41:06Z"}]
 ```
 
-Only the exception class name is sent, matched by `^[A-Z][A-Za-z0-9_.]{0,120}: `; the message is dropped because it can contain SQL and lead data. `app/durable_jobs.py:_execute_job` prefixes the class name so a failure like the 32,767-parameter rebuild is countable in the field.
+A crashed audit is counted as `QueueAudit.<class>`. Only the exception class name is sent, matched by `^[A-Z][A-Za-z0-9_.]{0,120}: `; the message is dropped because it can contain SQL and lead data. `app/durable_jobs.py:_execute_job` prefixes the class name so a failure like the 32,767-parameter rebuild is countable in the field.
 
 Bounds and allowlists:
 
@@ -224,7 +223,7 @@ Cohort selection is by explicit environment value per install; there is no centr
 ## Open work
 
 - **Canary rollout** — stages 1–4 above; no field data recorded.
-- **Field tuning** — the defaults (`FALLBACK_WINS` 3, `EFFICIENCY_MIN_ENROLLMENTS` 1000, `EFFICIENCY_MIN_UTILIZATION` 50, `EMERGENCY_COOLDOWN_MINUTES` 30, `HALF_INBOX_DAYS` 3, `STALE_REBUILD_HOURS` 48, horizon 45) are untuned against production traffic. Healthy-state simulations live in `tests/test_queue_audit_false_positives.py`.
+- **Field tuning** — the defaults (`FALLBACK_WINS` 3, `EFFICIENCY_MIN_ENROLLMENTS` 1000, `EFFICIENCY_MIN_UTILIZATION` 50, `EMERGENCY_COOLDOWN_MINUTES` 30, `HALF_INBOX_DAYS` 3, horizon 45) are untuned against production traffic. Healthy-state simulations live in `tests/test_queue_audit_false_positives.py`.
 - **Hub-side queue telemetry** — the receiver's handling of the `queue` block and incident dedupe is outside this tree.
 - **Slot-for-slot parity record** — classic vs v2 on one fixture is asserted by key sets in `tests/test_queue_classic.py`, not stored as an artifact.
 - **Legacy removal** — checklist below.
@@ -248,7 +247,7 @@ Legacy mode and the latch are temporary. Remove every item below together; leavi
 ### An incident means
 
 - `critical` severity (`duplicate_slot`, `over_capacity`, `missing_next_step`, `slot_inbox_unassigned`, `global_rebuild_failed`, `queue_audit_error`): sends are at risk or the audit itself failed.
-- `warning`: a rule violation the rebuild repairs (`slot_non_sending_day`, `slot_outside_hours`, `slot_in_past`, `slot_inbox_paused`, `slot_campaign_paused`, `min_gap_violation`, `half_inbox_underuse`, `slot_beyond_horizon`, `global_rebuild_stale`).
+- `warning`: `sending_stalled` (check the send job and inbox credentials), or a rule violation the rebuild repairs (`slot_non_sending_day`, `slot_outside_hours`, `slot_in_past`, `slot_inbox_paused`, `slot_campaign_paused`, `min_gap_violation`, `half_inbox_underuse`, `slot_beyond_horizon`).
 - `mode_switched_to_legacy`: an info event from the latch.
 
 ### Inspect
