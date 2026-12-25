@@ -69,7 +69,7 @@ def test_wrong_current_password_is_rejected(client, headers):
     assert _login(client, OLD).status_code == 200
 
 
-@pytest.mark.parametrize("weak", ["Short1", "alllower1", "ALLUPPER1", "NoDigitsHere"])
+@pytest.mark.parametrize("weak", ["Short1", "alllower1", "ALLUPPER1", "NoDigitsHere", "Aa1" + "x" * 70, "Aa1" + "é" * 35])
 def test_weak_new_password_is_rejected(client, headers, weak):
     assert _change(client, headers, OLD, weak).status_code == 422
     assert _login(client, OLD).status_code == 200

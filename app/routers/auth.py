@@ -94,6 +94,12 @@ def _require_setup_code(code: str | None) -> None:
 # Schemas
 # ---------------------------------------------------------------------------
 
+def _check_password_bytes(password: str) -> None:
+    # bcrypt raises on longer input.
+    if len(password.encode()) > 72:
+        raise ValueError("Password must be at most 72 bytes")
+
+
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=150)
     email: str = Field(min_length=5, max_length=255)
@@ -126,6 +132,7 @@ class RegisterRequest(BaseModel):
             raise ValueError("Password must contain at least one lowercase letter")
         if not any(c.isdigit() for c in v):
             raise ValueError("Password must contain at least one digit")
+        _check_password_bytes(v)
         return v
 
 
@@ -147,6 +154,7 @@ class ChangePasswordRequest(BaseModel):
             raise ValueError("Password must contain at least one lowercase letter")
         if not any(c.isdigit() for c in v):
             raise ValueError("Password must contain at least one digit")
+        _check_password_bytes(v)
         return v
 
 
