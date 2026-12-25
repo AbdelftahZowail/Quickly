@@ -86,6 +86,21 @@ ALREADY_UNSUBSCRIBED_HTML = _UNSUBSCRIBE_HTML.replace(
     "You are already unsubscribed and will not receive any more emails from us.",
 )
 
+CONFIRM_UNSUBSCRIBE_HTML = (
+    _UNSUBSCRIBE_HTML.split("<body>")[0].replace("<title>Unsubscribed", "<title>Unsubscribe")
+    + """<body>
+  <div class="card">
+    <h1>Unsubscribe?</h1>
+    <p>Press the button to stop receiving these emails.</p>
+    <form method="post" style="margin-top: 24px">
+      <button type="submit" style="font-size: 16px; padding: 12px 24px; border: 0;
+              border-radius: 8px; background: #111; color: #fff; cursor: pointer">Unsubscribe</button>
+    </form>
+  </div>
+</body>
+</html>"""
+)
+
 INVALID_UNSUBSCRIBE_HTML = "<p>Invalid or expired unsubscribe link.</p>"
 
 
@@ -226,6 +241,24 @@ async def record_email_click(db: AsyncSession, token: str, ip: str | None) -> bo
         },
     )
     return True
+
+
+async def unsubscribe_page(db: AsyncSession, token: str) -> tuple[str, int]:
+    """Page for opening the link; changes nothing.  Return (html_body, http_status)."""
+    row = (
+        await db.execute(select(LeadUnsubscribeToken).where(LeadUnsubscribeToken.token == token))
+    ).scalar_one_or_none()
+    if not row:
+        return INVALID_UNSUBSCRIBE_HTML, 404
+    status = await db.scalar(
+        select(CampaignLead.enrollment_status).where(
+            CampaignLead.lead_id == row.lead_id,
+            CampaignLead.campaign_id == row.campaign_id,
+        )
+    )
+    if status in (None, "unsubscribed"):
+        return ALREADY_UNSUBSCRIBED_HTML, 200
+    return CONFIRM_UNSUBSCRIBE_HTML, 200
 
 
 async def process_unsubscribe(db: AsyncSession, token: str) -> tuple[str, int]:

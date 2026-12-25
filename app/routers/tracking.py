@@ -32,6 +32,7 @@ from app.tracking_events import (
     record_email_click,
     record_email_open,
     process_unsubscribe,
+    unsubscribe_page,
     resolve_click_redirect_url,
 )
 from app.client_ip import client_ip_from_request
@@ -77,16 +78,29 @@ async def click_redirect(
     return RedirectResponse(url=dest, status_code=302)
 
 
-@router.api_route("/u/{token}", methods=["GET", "POST"], include_in_schema=False)
+@router.get("/u/{token}", include_in_schema=False)
+async def unsubscribe_confirm(
+    token: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Ask before unsubscribing.
+
+    Mail security gateways fetch every link in a message, so a GET must not
+    change anything (RFC 8058 section 1).
+    """
+    html, status = await unsubscribe_page(db, token)
+    return Response(content=html, media_type="text/html", status_code=status)
+
+
+@router.post("/u/{token}", include_in_schema=False)
 async def unsubscribe(
     token: str,
     db: AsyncSession = Depends(get_db),
 ):
     """Process an unsubscribe request.
 
-    Works both as a one-click server-side action (no browser needed – the
-    email client just fires a POST/GET) and as a human-readable page when
-    opened in a browser.  The token encodes the (lead, campaign) pair so we
+    Called by the mail provider's one-click button (RFC 8058) and by the
+    confirmation page.  The token encodes the (lead, campaign) pair so we
     know exactly which campaign to stop.
 
     Actions:

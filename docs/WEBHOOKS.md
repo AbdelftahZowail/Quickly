@@ -197,7 +197,7 @@ Fires when an incoming message is matched to a known lead.
 
 ### `lead.unsubscribed`
 
-Fires when a lead clicks the unsubscribe link.
+Fires when a lead confirms on the unsubscribe page or uses their mail provider's unsubscribe button.
 
 ```json
 {

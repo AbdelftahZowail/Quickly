@@ -1475,7 +1475,11 @@ Click-tracking redirect. Records a click event and 302-redirects to the original
 
 ### `GET /u/{token}`
 
-Unsubscribe link. Marks the lead as unsubscribed, removes pending queue slots, and shows a confirmation page.
+Unsubscribe link. Shows a page with an Unsubscribe button and changes nothing, so link scanners cannot unsubscribe a lead.
+
+### `POST /u/{token}`
+
+Marks the lead as unsubscribed and removes pending queue slots. Used by the page's button and by one-click unsubscribe in Gmail and Yahoo (RFC 8058).
 
 ### `GET /api/caddy/ask`
 

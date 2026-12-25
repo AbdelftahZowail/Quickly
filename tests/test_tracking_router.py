@@ -340,7 +340,7 @@ async def test_click_redirect_fires_webhook(session, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# GET /u/{token} — unsubscribe
+# /u/{token} — GET asks, POST unsubscribes
 # ---------------------------------------------------------------------------
 
 
@@ -369,6 +369,37 @@ async def test_unsubscribe_invalid_token_returns_404(session, monkeypatch):
     resp = await unsubscribe(token="no-such-token", db=session)
 
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_link_scanner_get_does_not_unsubscribe_but_one_click_post_does(
+    engine, session, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    monkeypatch.setattr("app.tracking_events.fire_webhook_event", _noop_webhook)
+    _lead, _campaign, cl, token = await _setup_unsubscribe(session)
+    await session.commit()
+    client = TestClient(app)
+
+    page = client.get(f"/u/{token}")
+    assert page.status_code == 200
+    assert '<form method="post"' in page.text
+    await session.refresh(cl)
+    assert cl.enrollment_status == "active"
+
+    # What Gmail and Yahoo send (RFC 8058).
+    done = client.post(f"/u/{token}", data={"List-Unsubscribe": "One-Click"})
+    assert done.status_code == 200
+    assert "been unsubscribed" in done.text
+    await session.refresh(cl)
+    assert cl.enrollment_status == "unsubscribed"
+
+    assert "Already unsubscribed" in client.get(f"/u/{token}").text
+    assert client.get("/u/unknown").status_code == 404
+    assert client.post("/u/unknown").status_code == 404
 
 
 @pytest.mark.asyncio
