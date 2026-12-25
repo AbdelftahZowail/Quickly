@@ -3107,3 +3107,31 @@ async def test_follow_up_wait_counts_from_the_local_send_day(
 
     scheduled = (await session.execute(select(QueueSlot.scheduled_date))).scalar_one()
     assert queue_logic._utc_to_campaign_date(scheduled, campaign) == expected
+
+
+@pytest.mark.asyncio
+async def test_round_robin_counts_todays_sends_once_across_inbox_chunks(session, monkeypatch):
+    from app import queue_logic
+
+    monkeypatch.setattr(queue_logic, "IN_CLAUSE_CHUNK_SIZE", 1)
+    monkeypatch.setattr(queue_logic._chunked, "__defaults__", (1,))
+    _freeze(monkeypatch, datetime(2026, 3, 3, 8, 0))
+    campaign = await make_campaign(session, sending_days=[0, 1, 2, 3, 4, 5, 6])
+    await make_sequence(session, campaign.id, position=0)
+    for index in range(2):
+        inbox = await make_inbox(
+            session, email=f"chunk{index}@example.com",
+            max_emails_per_day=2, wait_minutes_between=10,
+        )
+        await make_campaign_inbox(session, campaign.id, inbox.id)
+        lead = await make_lead(session, email=f"done{index}@example.com")
+        await make_email_log(
+            session, lead_id=lead.id, campaign_id=campaign.id, inbox_id=inbox.id,
+            sequence_index=0, sent_at=datetime(2026, 3, 3, 7, 0),
+        )
+    ids = await _new_leads(session, campaign, "chunk", 2)
+
+    await queue_logic.recalculate_queue_round_robin(session, ids, horizon_end=date(2026, 4, 1))
+
+    dates = (await session.execute(select(QueueSlot.scheduled_date))).scalars().all()
+    assert {d.date() for d in dates} == {date(2026, 3, 3)}

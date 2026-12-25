@@ -1963,11 +1963,15 @@ async def recalculate_queue_round_robin(
                 shared_cache[last_dt_key] = dt_local
 
         # Also account for today's already-sent emails (QueueSlots deleted post-send)
+        chunk_ids = set(_chunk)
         for cid in active_campaign_ids:
             campaign_c, inboxes_c, _ = campaign_data[cid]
             _today = _campaign_now(campaign_c).date()
             # An inbox shared by campaigns is counted once, on its first one's day.
-            own = [i[0] for i in inboxes_c if inbox_to_campaign.get(i[0]) == cid]
+            own = [
+                i[0] for i in inboxes_c
+                if i[0] in chunk_ids and inbox_to_campaign.get(i[0]) == cid
+            ]
             if not own:
                 continue
             today_sent = await session.execute(
